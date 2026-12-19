@@ -60,18 +60,42 @@ internal object ScrollPolicy {
     }
 }
 
+internal enum class SendMatch(val label: String) {
+    NONE("없음"), ID("ID"), LABEL("라벨"), POSITION("위치"), BLOCKED("제외"), IME("입력기");
+
+    fun merge(other: SendMatch): SendMatch = when {
+        this == BLOCKED || other == BLOCKED -> BLOCKED
+        this == ID || other == ID -> ID
+        this == LABEL || other == LABEL -> LABEL
+        else -> NONE
+    }
+}
+
 internal data class SendButton(
     val box: BoxBounds, val clickable: Boolean, val visible: Boolean, val enabled: Boolean,
-    val matches: Boolean,
+    val match: SendMatch,
 )
+
+internal data class SendChoice(val index: Int, val method: SendMatch)
+
+internal data class SendTarget(val method: SendMatch, val box: BoxBounds, val type: String) {
+    fun summary() = "${method.label} $type [${box.left},${box.top}][${box.right},${box.bottom}]"
+}
+
+internal data class SendAttempt(
+    val field: Field, val target: SendTarget, val clickAccepted: Boolean, val tapped: Boolean = false,
+) {
+    val canTap get() = !tapped && target.method != SendMatch.IME
+    fun canRetry(current: Field, choice: SendTarget) = canTap && field.matches(current) && target == choice
+}
 
 internal object SendPolicy {
     inline fun hasContent(showingHint: Boolean, empty: () -> Boolean) = !showingHint && !empty()
 
-    // An IME action can also mean "search" or "next". Require a bottom composer.
-    fun imeCandidate(field: Field, screen: BoxBounds): Boolean {
+    fun imeCandidate(field: Field, screen: BoxBounds, actionLabel: CharSequence?): Boolean {
         val id = field.viewId.orEmpty().substringAfterLast('/').lowercase()
-        return field.bounds.centerY >= screen.centerY && "search" !in id && "query" !in id
+        return field.bounds.centerY >= screen.centerY && "search" !in id && "query" !in id &&
+            actionLabel?.toString()?.trim()?.lowercase().orEmpty() in labels
     }
 
     fun input(fields: List<Field>, focused: Int?, remembered: Field?): Int? {
@@ -85,41 +109,57 @@ internal object SendPolicy {
             ?: remembered.viewId?.let { id -> usable.singleOrNull { fields[it].viewId == id } }
     }
 
-    private val labels = setOf("보내기", "전송", "메시지 보내기", "메시지 전송", "send", "send message")
-    private val sendId = Regex("""(?:^|_)send(?:_message)?(?:_button|_btn|_icon|_view)?$""")
-    private val decoy = Regex("""(?:^|_)(?:attach\w*|mic\w*|emoji|like|voice|audio|photo|gift|camera|sticker|reaction)(?:_|$)""")
+    private val labels = setOf(
+        "보내기", "전송", "메시지 보내기", "메시지 전송", "보내기 버튼", "전송 버튼", "프롬프트 전송",
+        "send", "send message", "send button", "send prompt",
+    )
+    private val decoy = Regex(
+        "mic|voice|audio|camera|gallery|photo|image_picker|like|heart|sticker|emoji|attach|reaction|" +
+            "gift|gif_button|record|cancel|stop|delete|clear_text|unsend|resend|sender|send_later|send_to|" +
+            "음성|마이크|카메라|사진|갤러리|좋아요|하트|스티커|이모지|이모티콘|첨부|녹음|취소|중지|삭제|선물",
+    )
 
-    // Called only for a nearby, non-editable button. No labels leave this function.
-    fun matches(id: String?, description: CharSequence?, label: CharSequence?): Boolean {
-        val name = id.orEmpty().substringAfterLast('/').replace(Regex("([a-z])([A-Z])"), "$1_$2").lowercase()
-        if (decoy.containsMatchIn(name)) return false
+    // Read labels only on the control and its non-editor descendants, never retain them.
+    fun evidence(id: String?, description: CharSequence?, label: CharSequence?): SendMatch {
+        val name = id.orEmpty().substringAfterLast('/').lowercase()
         val spoken = description?.toString()?.trim()?.lowercase().orEmpty()
         val printed = label?.toString()?.trim()?.lowercase().orEmpty()
-        if (spoken.isNotEmpty() || printed.isNotEmpty()) {
-            return (spoken.isEmpty() || spoken in labels) && (printed.isEmpty() || printed in labels)
-        }
-        return sendId.containsMatchIn(name)
+        if (decoy.containsMatchIn(name) || decoy.containsMatchIn(spoken) || decoy.containsMatchIn(printed))
+            return SendMatch.BLOCKED
+        if ("send" in name) return SendMatch.ID
+        if (spoken in labels || printed in labels) return SendMatch.LABEL
+        return SendMatch.NONE
     }
 
     fun near(input: BoxBounds, button: BoxBounds, unit: Int): Boolean {
         if (!input.valid || !button.valid || button.width > unit * 3 || button.height > unit * 2) return false
-        val horizontalGap = max(input.left - button.right, button.left - input.right)
-        return horizontalGap <= unit * 2 &&
-            button.centerY in (input.top - unit / 3)..(input.bottom + unit / 3)
+        val gap = max(input.left - button.right, button.left - input.right)
+        return gap <= unit * 2 && button.top < input.bottom && button.bottom > input.top
     }
 
-    // A tied result is ambiguous. The caller distinguishes it from no candidates.
-    fun pick(input: BoxBounds, buttons: List<SendButton>, unit: Int): Int? {
-        val scores = buttons.indices.filter { i ->
+    fun toRight(input: BoxBounds, box: BoxBounds) = box.left + box.width / 2 >= input.right
+
+    fun pick(
+        input: BoxBounds, buttons: List<SendButton>, unit: Int, hasText: Boolean, complete: Boolean = true,
+    ): SendChoice? {
+        if (!hasText) return null
+        val usable = buttons.indices.filter { i ->
             val b = buttons[i]
-            b.clickable && b.visible && b.enabled && b.matches && near(input, b.box, unit)
-        }.associateWith { i ->
+            b.clickable && b.visible && b.enabled && b.match != SendMatch.BLOCKED && near(input, b.box, unit)
+        }
+        val known = usable.filter { buttons[it].match == SendMatch.ID || buttons[it].match == SendMatch.LABEL }
+        if (known.isEmpty()) {
+            if (!complete) return null
+            val index = usable.singleOrNull { toRight(input, buttons[it].box) } ?: return null
+            return SendChoice(index, SendMatch.POSITION)
+        }
+        val scores = known.associateWith { i ->
             val box = buttons[i].box
             val gap = max(0, max(input.left - box.right, box.left - input.right))
-            val leftPenalty = if (box.right <= input.left) unit else 0
-            gap + abs(box.centerY - input.centerY) + leftPenalty
+            gap + abs(box.centerY - input.centerY) + if (box.right <= input.left) unit else 0
         }
         val best = scores.values.minOrNull() ?: return null
-        return scores.keys.singleOrNull { scores[it] == best }
+        val index = known.singleOrNull { scores[it] == best } ?: return null
+        return SendChoice(index, buttons[index].match)
     }
 }

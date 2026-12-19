@@ -12,7 +12,7 @@ class ChatPolicyTest {
     private val field = Field(null, 100, 1610, 800, 1690)
     private val input = field.bounds
     private val unit = 80
-    private val button = SendButton(BoxBounds(810, 1610, 890, 1690), true, true, true, true)
+    private val button = SendButton(BoxBounds(810, 1610, 890, 1690), true, true, true, SendMatch.LABEL)
 
     @Test fun prefersLargeVisibleChatAboveComposer() {
         val list = ScrollTarget(chat, true, true, true)
@@ -52,26 +52,29 @@ class ChatPolicyTest {
         assertNull(SendPolicy.input(listOf(field.copy(enabled = false), other), 0, other))
     }
 
+    private fun matches(id: String?, description: String?, label: String?) =
+        SendPolicy.evidence(id, description, label) in setOf(SendMatch.ID, SendMatch.LABEL)
+
     @Test fun acceptsExactLabelsAndComposerIds() {
         for (label in listOf("보내기", "전송", "Send", "send", "Send message", "메시지 보내기")) {
-            assertTrue(SendPolicy.matches(null, label, null))
-            assertTrue(SendPolicy.matches(null, null, label))
+            assertTrue(matches(null, label, null))
+            assertTrue(matches(null, null, label))
         }
-        for (id in listOf("send", "composer_send", "btn_send", "chat:id/sendButton",
+        for (id in listOf("send", "composer_send", "btn_send", "chat:id/sendButton", "direct_send_button_container",
             "com.instagram.android:id/row_thread_composer_button_send")) {
-            assertTrue(id, SendPolicy.matches(id, null, null))
+            assertTrue(id, matches(id, null, null))
         }
     }
 
     @Test fun rejectsDecoysAndConflictingEvidence() {
         for (id in listOf("attach", "mic", "emoji", "like", "send_like", "send_voice",
             "resend", "sender", "unsend", "emoji_send")) {
-            assertFalse(id, SendPolicy.matches(id, null, null))
+            assertFalse(id, matches(id, null, null))
         }
-        assertFalse(SendPolicy.matches("btn_send", "Like", null))
-        assertFalse(SendPolicy.matches("mic", "Send", null))
-        assertFalse(SendPolicy.matches(null, "Send a gift", null))
-        assertFalse(SendPolicy.matches(null, null, "전송 취소"))
+        assertFalse(matches("btn_send", "Like", null))
+        assertFalse(matches("mic", "Send", null))
+        assertFalse(matches(null, "Send a gift", null))
+        assertFalse(matches(null, null, "전송 취소"))
     }
 
     @Test fun choosesNearestUsableSendAndRejectsTies() {
@@ -79,16 +82,70 @@ class ChatPolicyTest {
         val left = button.copy(box = BoxBounds(10, 1610, 90, 1690))
         val farther = button.copy(box = BoxBounds(900, 1610, 980, 1690))
         val rejected = listOf(button.copy(clickable = false), button.copy(enabled = false),
-            button.copy(visible = false), button.copy(matches = false), wrongRow)
-        assertNull(SendPolicy.pick(input, rejected, unit))
-        assertEquals(2, SendPolicy.pick(input, listOf(left, farther, button) + rejected, unit))
-        assertNull(SendPolicy.pick(input, listOf(button, button), unit))
+            button.copy(visible = false), button.copy(match = SendMatch.BLOCKED), wrongRow)
+        assertNull(SendPolicy.pick(input, rejected, unit, true))
+        assertEquals(2, SendPolicy.pick(input, listOf(left, farther, button) + rejected, unit, true)?.index)
+        assertNull(SendPolicy.pick(input, listOf(button, button), unit, true))
     }
 
-    @Test fun imeFallbackAvoidsSearchAndTopFields() {
-        assertTrue(SendPolicy.imeCandidate(field, screen))
-        assertFalse(SendPolicy.imeCandidate(field.copy(viewId = "id/search_box"), screen))
-        assertFalse(SendPolicy.imeCandidate(field.copy(top = 50, bottom = 100), screen))
+    @Test fun instagramComposerChildEvidenceAndUnlabelledPosition() {
+        val dm = BoxBounds(180, 2121, 879, 2271)
+        val right = button.copy(box = BoxBounds(884, 2120, 1064, 2270), match = SendMatch.NONE)
+        val child = SendPolicy.evidence(null, null, "보내기")
+        val parent = right.copy(match = right.match.merge(child))
+        assertEquals(SendChoice(0, SendMatch.LABEL), SendPolicy.pick(dm, listOf(parent), 144, true))
+        val id = right.copy(match = SendPolicy.evidence("row_thread_send_button_view", null, null))
+        assertEquals(SendChoice(0, SendMatch.ID), SendPolicy.pick(dm, listOf(id), 144, true))
+        assertEquals(SendChoice(0, SendMatch.POSITION), SendPolicy.pick(dm, listOf(right), 144, true))
+        assertNull(SendPolicy.pick(dm, listOf(right), 144, false))
+        assertNull(SendPolicy.pick(dm, listOf(parent), 144, false))
+        assertNull(SendPolicy.pick(dm, listOf(right), 144, true, complete = false))
+        assertNull(SendPolicy.pick(dm, listOf(right, right), 144, true))
+        assertNull(SendPolicy.pick(dm, listOf(right.copy(box = BoxBounds(900, 1900, 1000, 2100))), 144, true))
+    }
+
+    @Test fun emptyRowIconsAreExcludedEvenWhenAParentLooksLikeSend() {
+        val blocked = listOf("mic", "voice", "camera", "gallery", "like", "heart", "sticker",
+            "음성", "카메라", "사진", "좋아요", "스티커", "send a voice message", "emoji", "attach")
+        val icons = blocked.map { label ->
+            val child = SendPolicy.evidence(null, label, null)
+            assertEquals(SendMatch.BLOCKED, child)
+            assertEquals(SendMatch.BLOCKED, SendPolicy.evidence("send_$label", null, null))
+            button.copy(match = SendMatch.ID.merge(child))
+        }
+        assertNull(SendPolicy.pick(input, icons, unit, false))
+        assertNull(SendPolicy.pick(input, icons, unit, true))
+        assertEquals(SendChoice(icons.size, SendMatch.LABEL), SendPolicy.pick(input, icons + button, unit, true))
+    }
+
+    @Test fun chatGptClaudeAndGeminiStyleComposerLayouts() {
+        val inside = button.copy(box = BoxBounds(704, 1610, 790, 1690))
+        for (control in listOf(inside, button, inside.copy(box = BoxBounds(712, 1580, 790, 1650)))) {
+            assertEquals(SendChoice(0, SendMatch.LABEL), SendPolicy.pick(input, listOf(control), unit, true))
+        }
+        assertNull(SendPolicy.pick(input, listOf(inside.copy(match = SendMatch.NONE)), unit, true))
+    }
+
+    @Test fun imeRequiresExplicitSendAndAvoidsSearchAndTopFields() {
+        assertTrue(SendPolicy.imeCandidate(field, screen, "Send"))
+        assertTrue(SendPolicy.imeCandidate(field, screen, "전송"))
+        for (label in listOf(null, "", "Search", "Next", "Done", "Enter"))
+            assertFalse(SendPolicy.imeCandidate(field, screen, label))
+        assertFalse(SendPolicy.imeCandidate(field.copy(viewId = "id/search_box"), screen, "Send"))
+        assertFalse(SendPolicy.imeCandidate(field.copy(top = 50, bottom = 100), screen, "Send"))
+    }
+
+    @Test fun clickResponseCannotByItselfAllowRepeatTapsOrAChangedTarget() {
+        val target = SendTarget(SendMatch.LABEL, button.box, "android.widget.Button")
+        for (accepted in listOf(false, true)) {
+            val first = SendAttempt(field, target, accepted)
+            assertTrue(first.canRetry(field, target))
+            assertFalse(first.canRetry(field.copy(left = 150), target))
+            assertFalse(first.canRetry(field, target.copy(method = SendMatch.POSITION)))
+            assertFalse(first.canRetry(field, target.copy(box = target.box.copy(right = 920))))
+            assertFalse(first.copy(tapped = true).canRetry(field, target))
+            assertFalse(first.copy(target = target.copy(method = SendMatch.IME)).canTap)
+        }
     }
 
     @Test fun hintsAndMissingOrEmptyTextNeverSend() {

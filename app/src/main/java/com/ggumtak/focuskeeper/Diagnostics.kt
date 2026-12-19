@@ -7,6 +7,9 @@ import android.os.Build
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -35,6 +38,43 @@ internal fun Context.detectKeyboard(): KeyboardStatus {
 internal object Diagnostics {
     private data class Note(val value: String, val time: Long = System.currentTimeMillis())
     val attempts = AttemptBudget()
+    val history = ShortcutHistory()
+    var delivery by mutableStateOf(KeyDelivery())
+        private set
+    @Volatile private var keyTime = 0L
+
+    fun resetDelivery() {
+        keyTime = 0L
+        delivery = KeyDelivery()
+    }
+
+    fun filterState(requested: Boolean, capable: Boolean, applied: Boolean, enabled: Set<String>) {
+        delivery = KeyDelivery(requested, capable, applied, delivery.seen)
+        history.retain(enabled)
+    }
+
+    // For ordinary keys only the delivery timestamp changes, never the key value.
+    fun keyReceived() {
+        keyTime = System.currentTimeMillis()
+        if (!delivery.seen) delivery = delivery.copy(seen = true)
+    }
+
+    private fun keyReport(): String {
+        val status = delivery
+        val time = keyTime
+        return buildString {
+            append("키 필터  요청 ${yes(status.requested)} · 권한 ${yes(status.capable)} · 적용 ${yes(status.applied)}")
+            append("\n키 입력 받음: ${yes(status.seen)} (마지막 시각 ${if (time == 0L) "없음" else format(time)})")
+            for (entry in history.snapshot()) {
+                append("\n${format(entry.time)}  ${entry.pkg} · ${entry.key}\n  ${entry.outcome}")
+                entry.search?.let { append("\n  전송 탐색  $it") }
+            }
+        }
+    }
+
+    private fun yes(flag: Boolean) = if (flag) "예" else "아니오"
+    private fun format(time: Long) = clock.format(Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault()))
+
     @Volatile var connected = false
     @Volatile var filter = "연결 대기"
     @Volatile var activeCount = 0
@@ -69,7 +109,7 @@ internal object Diagnostics {
 
     private val clock = DateTimeFormatter.ofPattern("HH:mm:ss")
     private fun display(note: Note?): String = if (note == null) "없음" else
-        clock.format(Instant.ofEpochMilli(note.time).atZone(ZoneId.systemDefault())) + "  " + note.value
+        format(note.time) + "  " + note.value
 
     fun report(master: Boolean, keyboard: KeyboardStatus, selected: Int): String = listOfNotNull(
         "서비스 연결  " + if (connected) "예" else "아니요",
@@ -78,12 +118,13 @@ internal object Diagnostics {
         if (connected && keyboard.detected != serviceKeyboard) "서비스 키보드 감지 상태 불일치" else null,
         "선택한 앱  ${selected}개 · 적용 ${activeCount}개",
         "이벤트 필터  $filter",
+        keyReport(),
         "마지막 이벤트  " + display(event),
         "마지막 확인  " + display(check),
         lastInApp?.takeIf { it != check && it != result }?.let { "앱에서 확인  " + display(it) },
         search?.let { "입력란 탐색  " + display(it) },
         lastBlock?.let { "최근 차단  " + display(it) },
-        "마지막 동작  " + display(result),
+        "마지막 포커스 동작  " + display(result),
         "최근 1분 시도  ${attempts.count(SystemClock.elapsedRealtime())}회",
     ).joinToString("\n")
 }

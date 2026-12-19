@@ -39,11 +39,51 @@ class ShortcutTest {
                 (ShortcutKey.PAGE_UP to Modifiers.NONE) to Shortcut.PAGE_UP,
                 (ShortcutKey.PAGE_DOWN to Modifiers.NONE) to Shortcut.PAGE_DOWN,
                 (ShortcutKey.ENTER to Modifiers.CTRL) to Shortcut.SEND,
+                (ShortcutKey.NUMPAD_ENTER to Modifiers.CTRL) to Shortcut.SEND,
             )
             for (key in ShortcutKey.entries) for (mod in Modifiers.entries) {
                 assertEquals(allowed[key to mod], ShortcutSettings(ctrl = ctrl).match(key, mod))
             }
         }
+    }
+
+    @Test fun numpadEnterPairsIndependentlyAndSendsOnlyOnce() {
+        assertTrue(press(ShortcutKey.NUMPAD_ENTER, Modifiers.CTRL))
+        assertFalse(press(ShortcutKey.ENTER, Modifiers.CTRL, down = false))
+        assertTrue(press(ShortcutKey.NUMPAD_ENTER, Modifiers.NONE, repeat = true))
+        assertTrue(press(ShortcutKey.NUMPAD_ENTER, Modifiers.NONE, down = false))
+        assertEquals(listOf(Shortcut.SEND), actions)
+    }
+
+    @Test fun directionalCtrlAndAllThreeLocks() {
+        val ctrl = CtrlTracker()
+        val locks = 0x100000 or 0x200000 or 0x400000
+        for (bit in listOf(0x1000, 0x2000, 0x4000)) {
+            val flags = ctrl.modifiers(1, bit or locks)
+            assertEquals(Modifiers.CTRL, flags.exact)
+            assertEquals(Shortcut.SEND, ShortcutSettings().match(ShortcutKey.NUMPAD_ENTER, flags.exact))
+        }
+        assertEquals(Modifiers.NONE, ctrl.modifiers(1, locks).exact)
+        assertEquals(Modifiers.ALT_SHIFT, ctrl.modifiers(1, locks or 0x10 or 0x80).exact)
+        for (extra in listOf(1, 2, 4, 8, 0x20000, 0x40000)) {
+            assertEquals(null, ShortcutSettings().match(ShortcutKey.ENTER, ctrl.modifiers(1, 0x2000 or extra).exact))
+        }
+    }
+
+    @Test fun tracksBothCtrlKeysPerDeviceWhenMetaStateIsMissing() {
+        val ctrl = CtrlTracker()
+        ctrl.change(1, right = false, down = true)
+        assertTrue(press(ShortcutKey.ENTER, ctrl.modifiers(1, 0).exact))
+        assertFalse(ctrl.modifiers(2, 0).ctrl)
+        ctrl.change(1, right = true, down = true)
+        ctrl.change(1, right = false, down = false)
+        assertTrue(ctrl.modifiers(1, 0).ctrl)
+        ctrl.change(1, right = true, down = false)
+        assertFalse(ctrl.modifiers(1, 0).ctrl)
+        assertTrue(press(ShortcutKey.ENTER, ctrl.modifiers(1, 0).exact, down = false))
+        ctrl.change(1, right = true, down = true)
+        ctrl.releaseDevice(1)
+        assertFalse(ctrl.modifiers(1, 0).ctrl)
     }
 
     @Test fun consumesMatchingReleaseEvenWhenModifierReleasedFirst() {

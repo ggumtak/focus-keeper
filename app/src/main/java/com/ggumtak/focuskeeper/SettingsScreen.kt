@@ -114,7 +114,17 @@ private fun ServiceStatus(enabled: Boolean, keyboard: KeyboardStatus) {
                 style = MaterialTheme.typography.bodyMedium,
             )
             if (enabled) {
-                Text("선택한 앱에서 입력란의 포커스를 복원할 수 있어요.")
+                val delivery = Diagnostics.delivery
+                val message = when {
+                    !delivery.needsRestart -> "선택한 앱에서 입력란의 포커스를 복원할 수 있어요."
+                    !delivery.capable || !delivery.applied ->
+                        "단축키 필터가 적용되지 않았어요. 접근성에서 포커스 키퍼를 껐다 켜 주세요."
+                    else -> "아직 키 입력이 없어요. 단축키를 눌러도 작동하지 않으면 접근성에서 포커스 키퍼를 껐다 켜 주세요."
+                }
+                Text(message, minLines = 3)
+                Button(onClick = {
+                    context.open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), "접근성 설정을 열 수 없어요.")
+                }) { Text("접근성 설정 열기") }
             } else {
                 Text("접근성 설정에서 포커스 키퍼를 선택하고 사용을 허용해 주세요.")
                 Button(onClick = {

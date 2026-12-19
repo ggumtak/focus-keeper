@@ -40,6 +40,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     @Volatile private var attached = false
     private var connected = false
     private val shortcuts = ShortcutTracker()
+    private val ctrlKeys = CtrlTracker()
+    private val inputRevision = AtomicLong()
+    private var pendingSend: Long? = null
     private var options = ShortcutSettings()
     private val session = AtomicLong()
     private val screen = object : BroadcastReceiver() {
@@ -82,6 +85,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        Diagnostics.resetDelivery()
         Diagnostics.connected = true
         if (!connected) {
             connected = true
@@ -130,18 +134,18 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             // Null or an empty package filter means "all" on Android.
             val subscriptions = AppAliases.expand(enabled)
             info.packageNames = subscriptions.ifEmpty { setOf(packageName) }.toTypedArray()
-            info.flags = info.flags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
-                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
             info.eventTypes = if (enabled.isEmpty()) 0 else
                 AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
                     AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or AccessibilityEvent.TYPE_VIEW_FOCUSED
             val filter = AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
-            info.flags = if (shortcutsConfig.shouldFilter(enabled.isNotEmpty(), only, keyboard)) {
-                info.flags or filter
-            } else {
-                info.flags and filter.inv()
+            val requested = shortcutsConfig.shouldFilter(enabled.isNotEmpty(), only, keyboard)
+            fun applyInfo() {
+                val flags = info.flags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                    AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                info.flags = if (requested) flags or filter else flags and filter.inv()
+                setServiceInfo(info)
             }
-            setServiceInfo(info)
+            applyInfo()
             val actual = serviceInfo
             val applied = actual != null && actual.eventTypes == info.eventTypes &&
                 actual.packageNames?.toSet() == info.packageNames?.toSet() &&
@@ -150,9 +154,15 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 // Some implementations may ignore a package update. Keep the local
                 // allowlist authoritative even if we must subscribe without a filter.
                 info.packageNames = null
-                setServiceInfo(info)
+                applyInfo()
+            } else if (actual != null && ((actual.flags and filter) != 0) != requested) {
+                applyInfo()
             }
-            val fallbackVerified = !applied && enabled.isNotEmpty() && serviceInfo?.let {
+            val readBack = serviceInfo
+            val capable = ((readBack?.capabilities ?: 0) and
+                AccessibilityServiceInfo.CAPABILITY_CAN_REQUEST_FILTER_KEY_EVENTS) != 0
+            val filtering = ((readBack?.flags ?: 0) and filter) != 0
+            val fallbackVerified = !applied && enabled.isNotEmpty() && readBack?.let {
                 it.packageNames.isNullOrEmpty() && it.eventTypes == info.eventTypes &&
                     (it.flags and AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS) != 0
             } == true
@@ -163,6 +173,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     Diagnostics.serviceKeyboard = keyboard
                     options = shortcutsConfig
                     packages = enabled
+                    Diagnostics.filterState(requested, capable, filtering, enabled)
                     Diagnostics.activeCount = enabled.size
                     Diagnostics.filter = when {
                         enabled.isEmpty() -> "중지"
@@ -195,53 +206,88 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     override fun onInputDeviceAdded(deviceId: Int) = updateKeyboard()
     override fun onInputDeviceRemoved(deviceId: Int) {
         shortcuts.releaseDevice(deviceId)
+        ctrlKeys.releaseDevice(deviceId)
         updateKeyboard()
     }
-    override fun onInputDeviceChanged(deviceId: Int) = updateKeyboard()
+    override fun onInputDeviceChanged(deviceId: Int) {
+        ctrlKeys.releaseDevice(deviceId)
+        updateKeyboard()
+    }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
+        Diagnostics.keyReceived()
         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
+        val down = event.action == KeyEvent.ACTION_DOWN
+        val device = event.deviceId
+        if (event.keyCode == KeyEvent.KEYCODE_CTRL_LEFT || event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT) {
+            ctrlKeys.change(device, event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT, down && !event.isCanceled)
+            return false
+        }
+        // Do not let a delayed fallback send a new draft after more typing.
+        if (down && event.repeatCount == 0) inputRevision.incrementAndGet()
         val key = when (event.keyCode) {
             KeyEvent.KEYCODE_DPAD_UP -> ShortcutKey.UP
             KeyEvent.KEYCODE_DPAD_DOWN -> ShortcutKey.DOWN
             KeyEvent.KEYCODE_PAGE_UP -> ShortcutKey.PAGE_UP
             KeyEvent.KEYCODE_PAGE_DOWN -> ShortcutKey.PAGE_DOWN
             KeyEvent.KEYCODE_ENTER -> ShortcutKey.ENTER
+            KeyEvent.KEYCODE_NUMPAD_ENTER -> ShortcutKey.NUMPAD_ENTER
             else -> return false
         }
-        val modifiers = when {
-            event.hasNoModifiers() -> Modifiers.NONE
-            event.hasModifiers(KeyEvent.META_ALT_ON) -> Modifiers.ALT
-            event.hasModifiers(KeyEvent.META_ALT_ON or KeyEvent.META_SHIFT_ON) -> Modifiers.ALT_SHIFT
-            event.hasModifiers(KeyEvent.META_CTRL_ON) -> Modifiers.CTRL
-            event.hasModifiers(KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON) -> Modifiers.CTRL_SHIFT
-            else -> Modifiers.OTHER
-        }
+        val modifiers = ctrlKeys.modifiers(device, KeyEvent.normalizeMetaState(event.metaState))
+        val repeat = event.repeatCount > 0
+        var pkg: String? = null
+        var blocked = false
+        var dispatch: Pair<WindowKey, Shortcut>? = null
         return try {
-            shortcuts.handle(
-                event.deviceId, key, modifiers, event.action == KeyEvent.ACTION_DOWN,
-                event.repeatCount > 0, now(), options,
-                foreground = {
-                    if (event.isCanceled || (keyboardOnly && event.device?.isVirtual != false)) null
-                    else shortcutWindow()
-                },
-                dispatch = ::queueShortcut,
+            val expected = options.match(key, modifiers.exact)
+            val allowed = !event.isCanceled && packages.isNotEmpty() && power.isInteractive &&
+                !keyguard.isKeyguardLocked && (!keyboardOnly || attached)
+            var front: WindowKey? = null
+            if (allowed && down && expected != null) {
+                val window = resolveWindow(packages, observed = { owner, denied ->
+                    pkg = owner
+                    blocked = denied
+                })
+                if (window != null) {
+                    window.root.release()
+                    front = window.key.takeIf { available(it) }
+                }
+            } else if (allowed && modifiers.modified) {
+                // A disabled shortcut or a key release never needs a tree walk.
+                val root = rootInActiveWindow
+                try {
+                    pkg = root?.packageName?.toString()
+                } finally {
+                    root?.release()
+                }
+            }
+            val consumed = shortcuts.handle(
+                device, key, modifiers.exact, down, repeat, now(), options, { front },
+                { window, command -> dispatch = window to command },
             )
+            val selected = pkg?.let { AppAliases.canonical(it) in packages } == true
+            val reason = when {
+                dispatch != null -> "처리 대기"
+                consumed -> if (down) "반복 처리됨" else "키 해제 처리됨"
+                !allowed -> "키보드 또는 화면 상태 확인 필요"
+                pkg != null && !selected -> "앱 미선택"
+                blocked -> "다른 창에 포커스"
+                pkg == null -> "활성 앱 확인 실패"
+                key.enter && !options.send -> "보내기 꺼짐"
+                !key.enter && !options.scroll -> "스크롤 꺼짐"
+                expected == null -> "조합 키 불일치"
+                !down || repeat -> "일치하는 누름 없음"
+                else -> "대상 창 확인 실패"
+            }
+            val ticket = Diagnostics.history.record(pkg ?: "?", selected, key, modifiers, down, repeat, reason)
+            dispatch?.let { (window, command) -> queueShortcut(window, command, ticket) }
+            consumed
         } catch (error: Exception) {
+            Diagnostics.history.record(pkg ?: "?", false, key, modifiers, down, repeat, "키 처리 오류")
             worker.post { Errors.record("filter", error) }
             false
         }
-    }
-
-    // Package filters restrict accessibility events, not global key callbacks. Only exact
-    // shortcut candidates reach this check. Resolve again on the worker before acting.
-    private fun shortcutWindow(): WindowKey? {
-        if (packages.isEmpty() || (keyboardOnly && !attached) || !power.isInteractive ||
-            keyguard.isKeyguardLocked
-        ) return null
-        val front = resolveWindow(packages) ?: return null
-        front.root.release()
-        return front.key.takeIf { available(it) }
     }
 
     private fun stillForeground(key: WindowKey, path: BoxBounds? = null): Boolean {
@@ -251,45 +297,66 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         return front.key == key && front.pathClear && available(key)
     }
 
-    private fun queueShortcut(key: WindowKey, command: Shortcut) {
-        val stamp = session.get()
-        val deadline = now() + if (command == Shortcut.SEND) 1_200L else 550L
-        worker.post {
-            guarded {
-                if (stamp != session.get() || now() > deadline || !available(key)) return@guarded
-                val front = resolveWindow(packages, key, onBlocked = Diagnostics::blocked) ?: return@guarded
-                val root = front.root
-                val actions = ChatActions(
-                    this, key, root,
-                    current = { stamp == session.get() && now() <= deadline },
-                    available = { path -> stillForeground(key, path) },
-                )
-                try {
-                    if (front.key != key) return@guarded
-                    val sending = command == Shortcut.SEND
-                    if (!actions.scan(sending)) {
-                        if (sending) Errors.skipped(SendIssue.CHANGED)
-                        return@guarded
+    private data class Command(
+        val key: WindowKey, val shortcut: Shortcut, val ticket: Long?, val stamp: Long,
+        val inputStamp: Long, val deadline: Long,
+    )
+
+    private fun queueShortcut(key: WindowKey, shortcut: Shortcut, ticket: Long?) {
+        val command = Command(key, shortcut, ticket, session.get(), inputRevision.get(),
+            now() + if (shortcut == Shortcut.SEND) 2_000L else 550L)
+        worker.post { execute(command) }
+    }
+
+    private fun execute(command: Command, prior: SendAttempt? = null) {
+        val key = command.key
+        val sending = command.shortcut == Shortcut.SEND
+        val ticket = command.ticket
+        fun report(reason: String, search: String? = null) = Diagnostics.history.update(ticket, reason, search)
+        fun valid() = (prior != null || session.get() == command.stamp) && now() <= command.deadline &&
+            (!sending || command.inputStamp == inputRevision.get())
+        if (sending && pendingSend != null && ticket != pendingSend) return report("이전 전송 확인 중")
+        if (prior != null) pendingSend = null
+        try {
+            if (!valid() || !available(key)) return report("창·입력 변경 또는 시간 초과")
+            val front = resolveWindow(packages, key, onBlocked = Diagnostics::blocked)
+                ?: return report("대상 창 확인 실패")
+            val root = front.root
+            val actions = ChatActions(this, key, root, ::valid) { path -> stillForeground(key, path) }
+            try {
+                if (front.key != key) return report("활성 창 변경")
+                if (!actions.scan(sending) || !valid() || !available(key)) return report("화면 탐색 중 변경")
+                actions.focusedField()?.let { remember(key, it) }
+                if (sending) {
+                    val result = actions.send(memory[key], prior) { session.get() == command.stamp }
+                    val failure = prior != null && !prior.clickAccepted && prior.target.method != SendMatch.IME
+                    report(if (failure) "클릭 실패 응답 · ${result.reason}" else result.reason, result.search)
+                    val next = result.pending
+                    if (next != null) {
+                        remember(key, next.field)
+                        pendingSend = ticket
+                        // Never keep nodes across a click. A rejected click may still have sent.
+                        val followup = command.copy(deadline = now() + 1_700L)
+                        worker.postDelayed({ execute(followup, next) }, 500L)
                     }
-                    if (!available(key)) return@guarded
-                    actions.focusedField()?.let { remember(key, it) }
-                    if (sending) {
-                        val field = actions.send(memory[key]) ?: return@guarded
-                        remember(key, field)
-                        cycle.reset(key)
-                        cycle.event(key, Change.CONTENT, now())
-                    } else {
-                        if (!actions.scroll(command, memory[key])) return@guarded
-                        cycle.afterScroll(key, now())
-                    }
-                    current = key
-                    scheduledRevision = revision.get()
-                    schedule()
-                } finally {
-                    actions.release()
-                    root.release()
+                    if (prior == null && next == null) return
+                    cycle.reset(key)
+                    cycle.event(key, Change.CONTENT, now())
+                } else {
+                    if (!actions.scroll(command.shortcut, memory[key])) return report("스크롤 실패")
+                    report("스크롤 처리됨")
+                    cycle.afterScroll(key, now())
                 }
+                current = key
+                scheduledRevision = revision.get()
+                schedule()
+            } finally {
+                actions.release()
+                root.release()
             }
+        } catch (error: Exception) {
+            report("단축키 동작 오류")
+            Errors.record("shortcut", error)
         }
     }
 
@@ -395,6 +462,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     }
 
     private fun inspect(hint: WindowKey, ticket: Long) {
+        if (pendingSend != null) return cycle.recheck(now())
         if (!power.isInteractive) return stop("화면 꺼짐")
         if (!selected(hint)) return stop("선택 해제")
         if (keyboardOnly && !attached) return stop("키보드 없음")
@@ -529,10 +597,13 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private fun cancelPending() {
         session.incrementAndGet()
         shortcuts.clear()
+        ctrlKeys.clear()
         revision.incrementAndGet()
         worker.removeCallbacksAndMessages(null)
         worker.post {
             current = null
+            Diagnostics.history.update(pendingSend, "화면 또는 설정 변경")
+            pendingSend = null
             pendingVerification = null
             memory.clear()
             cycle.reset()
@@ -568,6 +639,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         input.unregisterInputDeviceListener(this)
         Diagnostics.filter = "연결 대기"
         Diagnostics.connected = false
+        Diagnostics.resetDelivery()
         Diagnostics.activeCount = 0
         configVersion.incrementAndGet()
         packages = emptySet()
@@ -582,6 +654,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         }
         connected = false
         Diagnostics.connected = false
+        Diagnostics.resetDelivery()
         Diagnostics.activeCount = 0
         Diagnostics.filter = "연결 대기"
         unregisterReceiver(screen)

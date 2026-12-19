@@ -59,8 +59,16 @@ internal fun InfoScreen(
         }
         Panel {
             Heading("진단")
+            OutlinedButton(onClick = {
+                copied = runCatching {
+                    val clipboard = requireNotNull(context.getSystemService(ClipboardManager::class.java))
+                    clipboard.setPrimaryClip(ClipData.newPlainText("포커스 키퍼 진단", snapshot()))
+                    "진단을 복사했어요."
+                }.getOrDefault("클립보드에 복사할 수 없어요.")
+            }) { Text("진단 복사") }
+            if (copied.isNotEmpty()) Text(copied)
             Text(report, style = MaterialTheme.typography.bodySmall)
-            Text("오류 로그를 복사하면 위 진단 정보와 오류 기록이 함께 복사돼요.",
+            Text("최근 1분 시도는 포커스 복원 횟수예요. 오류 로그를 복사하면 진단과 오류 기록이 함께 복사돼요.",
                 style = MaterialTheme.typography.bodySmall)
             OutlinedButton(onClick = {
                 scope.launch {
@@ -74,13 +82,12 @@ internal fun InfoScreen(
                     }.getOrDefault("클립보드에 복사할 수 없어요.")
                 }
             }) { Text("오류 로그 복사") }
-            if (copied.isNotEmpty()) Text(copied)
         }
         Panel {
             Heading("개인정보 보호")
-            Text("선택한 앱에서 창과 입력란의 위치, 식별자, 포커스 상태를 확인해요. 단축키를 켜면 Android가 다른 앱의 키 입력도 서비스에 전달할 수 있어요. 선택한 앱에서 지정한 단축키만 처리하고 나머지 키는 그대로 통과시켜요. 키 입력은 기록하지 않아요.")
+            Text("선택한 앱에서 창과 입력란의 위치, 식별자, 포커스 상태를 확인해요. 단축키를 켜면 Android가 다른 앱의 키 입력도 서비스에 전달할 수 있어요. 선택한 앱에서 지정한 단축키만 처리하고 나머지 키는 그대로 통과시켜요. 일반 키의 종류나 입력한 글자는 기록하지 않아요. 마지막 키 수신 시각과 조합 키를 누른 상태의 Enter·위아래 화살표·Page Up/Down, 조합 키 상태, 앱 패키지명, 처리 결과를 진단용으로 메모리에만 보관해요. 선택한 앱별 최근 5건과 그 외 최근 1건만 남아요.")
             Text("일부 기기에서는 Google 앱이 Gemini 화면을 열어요. Gemini와 Google은 스위치 하나로 함께 켜지며 Google 검색 화면에서도 동작해요.")
-            Text("전송할 때만 입력란이 비었는지 확인하고, 전송 버튼을 찾기 위해 입력란 근처의 버튼 이름과 설명을 읽어요. 메시지나 버튼 문구는 저장하거나 로그에 남기지 않아요.")
+            Text("전송할 때만 입력란이 비었는지 확인하고, 전송 버튼을 찾기 위해 입력란 근처의 버튼 이름과 설명을 읽어요. 버튼 표시가 없으면 오른쪽에 남은 버튼이 하나일 때 위치로 선택해요. 클릭 후에도 내용이 남아 있으면 같은 버튼을 한 번 탭할 수 있어요. 메시지나 버튼 문구는 저장하거나 로그에 남기지 않아요.")
             Text("진단에는 대상 앱, 시각, 키보드 상태, 동작 결과와 횟수, 입력란 후보 수와 선택한 입력란의 클래스·위치를 잠시 보관해요. 차단 시 다른 앱을 포함한 창의 패키지명, 종류, 포커스·활성 상태와 차단 창의 층도 표시해요. 창 제목과 화면 문구는 기록하지 않아요. 오류 기록은 시각, 오류 유형, 코드 위치, 전송을 건너뛴 이유만 기기에 저장해요.")
             Text("사용 통계를 수집하지 않아요. 앱 선택과 설정은 기기에만 저장해요. 업데이트 확인과 설치 파일·검증 파일 다운로드에만 GitHub에 접속해요. 앱을 열 때 자동 확인은 하루에 한 번까지만 하며, 직접 확인할 수도 있어요. 파일은 업데이트를 누르면 받아요.")
         }

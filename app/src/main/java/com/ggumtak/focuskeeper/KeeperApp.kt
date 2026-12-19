@@ -16,9 +16,10 @@ internal const val USE_CTRL = "scroll_ctrl"
 internal enum class SendIssue(val reason: String) {
     INPUT("입력란을 확인할 수 없음"),
     AMBIGUOUS("전송 버튼을 구분할 수 없음"),
-    UNAVAILABLE("전송 버튼 또는 입력기 동작 없음"),
+    UNAVAILABLE("보내기 버튼 못 찾음"),
     CHANGED("전송 전에 화면이 바뀜"),
-    REJECTED("앱이 전송 동작을 거부함"),
+    REJECTED("클릭 및 탭 실패"),
+    UNCONFIRMED("전송 확인 실패 · 입력칸에 내용 남음"),
 }
 
 internal val Context.settings: SharedPreferences

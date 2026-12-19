@@ -108,6 +108,7 @@ internal fun AccessibilityService.resolveWindow(
     hint: WindowKey? = null,
     path: BoxBounds? = null,
     locked: Boolean = false,
+    observed: ((String?, Boolean) -> Unit)? = null,
     onBlocked: ((String) -> Unit)? = null,
 ): Foreground? {
     val list = windows.orEmpty()
@@ -142,6 +143,16 @@ internal fun AccessibilityService.resolveWindow(
         val policy = WindowPolicy(metrics.widthPixels, metrics.heightPixels, (64 * metrics.density).toInt())
         val decision = policy.resolve(selected, surfaces, fallback, hint, locked) {
             roots[it.id]?.hasPopupEditor() == true
+        }
+        if (observed != null) {
+            val pkg = when (decision) {
+                is WindowDecision.Allow -> roots[decision.key.id]?.packageName?.toString()
+                is WindowDecision.Block -> decision.window?.let { blocker ->
+                    blocker.pkg ?: list.firstOrNull { it.id == blocker.id }?.let { readRoot(it)?.packageName?.toString() }
+                }
+                WindowDecision.Unavailable -> active?.packageName?.toString()
+            }
+            observed(pkg, decision is WindowDecision.Block)
         }
         when (decision) {
             WindowDecision.Unavailable -> return null

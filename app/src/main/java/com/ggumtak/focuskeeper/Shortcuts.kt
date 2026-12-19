@@ -1,6 +1,48 @@
 package com.ggumtak.focuskeeper
 
-internal enum class ShortcutKey { UP, DOWN, PAGE_UP, PAGE_DOWN, ENTER, OTHER }
+internal enum class ShortcutKey(val label: String) {
+    UP("Up"), DOWN("Down"), PAGE_UP("PageUp"), PAGE_DOWN("PageDown"),
+    ENTER("Enter"), NUMPAD_ENTER("NumpadEnter"), OTHER("");
+
+    val enter get() = this == ENTER || this == NUMPAD_ENTER
+}
+
+// Android KeyEvent metaState bits. Include both directional bits and the
+// aggregate bit for each modifier. Lock states do not change a shortcut.
+internal data class KeyModifiers(val ctrl: Boolean, val alt: Boolean, val shift: Boolean,
+    val meta: Boolean, val extra: Boolean) {
+    val modified get() = ctrl || alt || shift || meta || extra
+    val exact get() = when {
+        meta || extra || (ctrl && alt) -> Modifiers.OTHER
+        ctrl -> if (shift) Modifiers.CTRL_SHIFT else Modifiers.CTRL
+        alt -> if (shift) Modifiers.ALT_SHIFT else Modifiers.ALT
+        shift -> Modifiers.OTHER
+        else -> Modifiers.NONE
+    }
+
+    fun summary() = "Ctrl=${bit(ctrl)} Alt=${bit(alt)} Shift=${bit(shift)} Meta=${bit(meta)}"
+    private fun bit(set: Boolean) = if (set) 1 else 0
+}
+
+internal class CtrlTracker {
+    private val held = mutableSetOf<Pair<Int, Boolean>>()
+
+    fun change(device: Int, right: Boolean, down: Boolean) {
+        if (down) held.add(device to right) else held.remove(device to right)
+    }
+
+    fun modifiers(device: Int, state: Int) = KeyModifiers(
+        ctrl = state and 0x7000 != 0 || (device to false) in held || (device to true) in held,
+        alt = state and 0x32 != 0,
+        shift = state and 0xc1 != 0,
+        meta = state and 0x70000 != 0,
+        extra = state and 0x0c != 0, // SYM or FUNCTION
+    )
+
+    fun releaseDevice(device: Int) { held.removeAll { it.first == device } }
+    fun clear() = held.clear()
+}
+
 internal enum class Modifiers { NONE, ALT, ALT_SHIFT, CTRL, CTRL_SHIFT, OTHER }
 internal enum class Shortcut { STEP_UP, STEP_DOWN, PAGE_UP, PAGE_DOWN, SEND }
 
@@ -13,7 +55,7 @@ internal data class ShortcutSettings(
         hasEnabledApps && (scroll || send) && (!keyboardOnly || attached)
 
     fun match(key: ShortcutKey, modifiers: Modifiers): Shortcut? {
-        if (key == ShortcutKey.ENTER) {
+        if (key.enter) {
             return if (send && modifiers == Modifiers.CTRL) Shortcut.SEND else null
         }
         if (!scroll) return null
@@ -50,12 +92,13 @@ internal class ShortcutTracker {
         // The modifier can be released before the main key.
         if (!down) return held.remove(slot) != null
         if (!repeat) held.remove(slot)
+        if (repeat && held[slot]?.shortcut == Shortcut.SEND) return true
         val action = settings.match(key, modifiers) ?: return false
         if (repeat) {
             val press = held[slot] ?: return false
             if (action != press.shortcut) return false
             if (foreground() != press.window) return false
-            if (action == Shortcut.SEND || now < press.next) return true
+            if (now < press.next) return true
             press.next = now + 340
             dispatch(press.window, action)
         } else {
