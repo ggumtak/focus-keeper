@@ -9,9 +9,6 @@ on:
 permissions:
   contents: read
 
-env:
-  ANDROID_BUILD_TOOLS: '36.0.0' # AGP 9.1.1 default
-
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -25,15 +22,14 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v5
-      - &install-android-sdk
-        name: Install Android SDK packages
+      - &accept-android-licenses
+        name: Accept Android SDK licenses
         shell: bash
         run: |
           set -euo pipefail
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           # Keep sdkmanager's exit code when yes stops on a closed pipe.
           "$sdkmanager" --sdk_root="$ANDROID_HOME" --licenses < <(yes)
-          "$sdkmanager" --sdk_root="$ANDROID_HOME" 'platforms;android-37' "build-tools;$ANDROID_BUILD_TOOLS"
       - name: Test, lint and build
         run: bash ./gradlew --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
       - uses: actions/upload-artifact@v6
@@ -61,15 +57,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
         with:
           cache-read-only: true
-      - *install-android-sdk
+      - *accept-android-licenses
       - name: Check release tools
         shell: bash
         run: |
           command -v gh
           command -v python3
           test -x "$JAVA_HOME/bin/keytool"
-          test -x "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner"
-          test -x "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/aapt2"
       - name: Sign and verify release
         shell: bash
         env:
@@ -92,10 +86,13 @@ jobs:
             -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" | sha256sum | cut -d' ' -f1)"
 
           bash ./gradlew --no-daemon :app:assembleRelease
+          # Gradle may have installed the SDK and Build Tools during assembly.
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' \
+            -exec test -x '{}/apksigner' \; -exec test -x '{}/aapt2' \; -print | sort -V | tail -n 1)"
+          [[ -n "$tools" ]] || { echo 'No Android Build Tools with apksigner and aapt2 found'; exit 1; }
           mkdir dist
           cp app/build/outputs/apk/release/app-release.apk dist/focus-keeper.apk
           cd dist
-          tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
           certs="$("$tools/apksigner" verify --verbose --print-certs focus-keeper.apk)"
           actual="$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ { print tolower($NF) }' <<< "$certs")"
           [[ "$actual" == "$expected" ]] || { echo 'Unexpected APK signer'; exit 1; }
