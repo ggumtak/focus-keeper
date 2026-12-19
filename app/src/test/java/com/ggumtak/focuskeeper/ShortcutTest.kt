@@ -125,6 +125,21 @@ class ShortcutTest {
         assertEquals(listOf(Shortcut.SEND), actions)
     }
 
+    @Test fun onePressDispatchesOnceEvenIfTheDriverKeepsReportingZeroRepeats() {
+        for (key in listOf(ShortcutKey.ENTER, ShortcutKey.NUMPAD_ENTER)) {
+            actions.clear()
+            assertTrue(press(key, Modifiers.CTRL))
+            repeat(26) { i ->
+                assertTrue(press(key, Modifiers.CTRL, repeat = i % 2 == 0, time = 1000L * i))
+            }
+            assertEquals(listOf(Shortcut.SEND), actions)
+            assertTrue(press(key, Modifiers.NONE, down = false))
+            assertTrue(press(key, Modifiers.CTRL, time = 27_000L))
+            assertEquals(listOf(Shortcut.SEND, Shortcut.SEND), actions)
+            assertTrue(press(key, Modifiers.CTRL, down = false))
+        }
+    }
+
     @Test fun disconnectAndServiceShutdownClearPairing() {
         assertTrue(press())
         tracker.releaseDevice(1)

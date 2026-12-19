@@ -61,9 +61,10 @@ internal object ScrollPolicy {
 }
 
 internal enum class SendMatch(val label: String) {
-    NONE("없음"), ID("ID"), LABEL("라벨"), POSITION("위치"), BLOCKED("제외"), IME("입력기");
+    NONE("없음"), ID("ID"), LABEL("라벨"), POSITION("위치"), BLOCKED("제외"), STOP("응답 생성 중"), IME("입력기");
 
     fun merge(other: SendMatch): SendMatch = when {
+        this == STOP || other == STOP -> STOP
         this == BLOCKED || other == BLOCKED -> BLOCKED
         this == ID || other == ID -> ID
         this == LABEL || other == LABEL -> LABEL
@@ -85,17 +86,35 @@ internal data class SendTarget(val method: SendMatch, val box: BoxBounds, val ty
 internal data class SendAttempt(
     val field: Field, val target: SendTarget, val clickAccepted: Boolean, val tapped: Boolean = false,
 ) {
-    val canTap get() = !tapped && target.method != SendMatch.IME
+    val canTap get() = !clickAccepted && !tapped && target.method != SendMatch.IME
+
+    fun revalidate(current: Field, buttons: List<SendButton>, complete: Boolean): SendChoice? {
+        if (!canTap || !field.matches(current) || buttons.any { it.match == SendMatch.STOP }) return null
+        val positional = target.method == SendMatch.POSITION
+        if (positional && (!complete || buttons.any { it.match == SendMatch.ID || it.match == SendMatch.LABEL }))
+            return null
+        val expected = if (positional) SendMatch.NONE else target.method
+        val index = buttons.indices.singleOrNull { i ->
+            val button = buttons[i]
+            button.enabled && button.visible && button.clickable && button.box == target.box &&
+                button.match == expected
+        } ?: return null
+        return SendChoice(index, target.method)
+    }
+
     fun canRetry(current: Field, choice: SendTarget) = canTap && field.matches(current) && target == choice
 }
 
 internal object SendPolicy {
     inline fun hasContent(showingHint: Boolean, empty: () -> Boolean) = !showingHint && !empty()
 
-    fun imeCandidate(field: Field, screen: BoxBounds, actionLabel: CharSequence?): Boolean {
+    // ACTION_IME_ENTER is often advertised without a label. An explicit
+    // unrelated action (Search, Next, etc.) must still be left alone.
+    fun imeCandidate(field: Field, screen: BoxBounds, advertised: Boolean, actionLabel: CharSequence?): Boolean {
         val id = field.viewId.orEmpty().substringAfterLast('/').lowercase()
-        return field.bounds.centerY >= screen.centerY && "search" !in id && "query" !in id &&
-            actionLabel?.toString()?.trim()?.lowercase().orEmpty() in labels
+        val label = actionLabel?.toString()?.trim()?.lowercase().orEmpty()
+        return advertised && field.bounds.centerY >= screen.centerY && "search" !in id && "query" !in id &&
+            (label.isEmpty() || label in labels)
     }
 
     fun input(fields: List<Field>, focused: Int?, remembered: Field?): Int? {
@@ -111,11 +130,14 @@ internal object SendPolicy {
 
     private val labels = setOf(
         "보내기", "전송", "메시지 보내기", "메시지 전송", "보내기 버튼", "전송 버튼", "프롬프트 전송",
-        "send", "send message", "send button", "send prompt",
+        "제출", "프롬프트 보내기", "프롬프트 제출", "제출 버튼",
+        "send", "send message", "send button", "send prompt", "submit", "submit prompt", "submit button",
     )
+    private val stop = Regex("stop|cancel|abort|중지|취소|중단|정지|멈추")
     private val decoy = Regex(
-        "mic|voice|audio|camera|gallery|photo|image_picker|like|heart|sticker|emoji|attach|reaction|" +
-            "gift|gif_button|record|cancel|stop|delete|clear_text|unsend|resend|sender|send_later|send_to|" +
+        "(?<!dyna)mic|voice|audio|camera|gallery|photo|image_picker|like|heart|sticker|emoji|attach|reaction|" +
+            "live|plus|more|menu|file_picker|upload|options|expand|gift|gif_button|record|delete|clear_text|" +
+            "unsend|resend|sender|send_later|send_to|라이브|파일|추가|더보기|더 보기|메뉴|플러스|" +
             "음성|마이크|카메라|사진|갤러리|좋아요|하트|스티커|이모지|이모티콘|첨부|녹음|취소|중지|삭제|선물",
     )
 
@@ -124,25 +146,65 @@ internal object SendPolicy {
         val name = id.orEmpty().substringAfterLast('/').lowercase()
         val spoken = description?.toString()?.trim()?.lowercase().orEmpty()
         val printed = label?.toString()?.trim()?.lowercase().orEmpty()
+        if (stop.containsMatchIn(name) || stop.containsMatchIn(spoken) || stop.containsMatchIn(printed))
+            return SendMatch.STOP
         if (decoy.containsMatchIn(name) || decoy.containsMatchIn(spoken) || decoy.containsMatchIn(printed))
             return SendMatch.BLOCKED
-        if ("send" in name) return SendMatch.ID
+        if ("send" in name || "submit" in name) return SendMatch.ID
         if (spoken in labels || printed in labels) return SendMatch.LABEL
         return SendMatch.NONE
     }
 
-    fun near(input: BoxBounds, button: BoxBounds, unit: Int): Boolean {
-        if (!input.valid || !button.valid || button.width > unit * 3 || button.height > unit * 2) return false
+    // Compose may place the action toolbar in a sibling subtree one row away.
+    fun inBand(input: BoxBounds, box: BoxBounds, unit: Int): Boolean =
+        box.bottom >= input.top - unit && box.top <= input.bottom + unit
+
+    fun nearbyControl(input: BoxBounds, button: BoxBounds, unit: Int): Boolean {
+        if (!input.valid || !button.valid || !inBand(input, button, unit)) return false
         val gap = max(input.left - button.right, button.left - input.right)
-        return gap <= unit * 2 && button.top < input.bottom && button.bottom > input.top
+        return gap <= unit * 2
     }
 
-    fun toRight(input: BoxBounds, box: BoxBounds) = box.left + box.width / 2 >= input.right
+    fun near(input: BoxBounds, button: BoxBounds, unit: Int): Boolean =
+        nearbyControl(input, button, unit) && button.width <= unit * 3 && button.height <= unit * 2
+
+    fun generating(input: BoxBounds, buttons: List<SendButton>, unit: Int) =
+        buttons.any { it.visible && it.match == SendMatch.STOP && near(input, it.box, unit) }
+
+    // Use a compact composer ancestor when exposed. Flattened Gemini trees
+    // can instead expose the editor and toolbar as separate window children.
+    fun composerArea(input: BoxBounds, ancestors: List<BoxBounds>, screen: BoxBounds, unit: Int): BoxBounds {
+        val area = ancestors.lastOrNull { box ->
+            box.left <= input.left && box.right >= input.right && box.top <= input.top &&
+                box.bottom >= input.bottom && box.height <= input.height + 3 * unit &&
+                box.height >= input.height + unit / 2 && box.width >= screen.width / 2
+        }
+        return area?.clip(screen) ?: BoxBounds(
+            screen.left, input.top - unit, screen.right, input.bottom + unit,
+        ).clip(screen)
+    }
+
+    private fun corner(input: BoxBounds, box: BoxBounds, container: BoxBounds, unit: Int): Boolean {
+        val x = box.left + box.width / 2
+        return x >= input.left + input.width * 2 / 3 && x in (container.right - unit)..container.right &&
+            box.centerY in (container.bottom - unit)..container.bottom
+    }
+
+    private fun positional(
+        input: BoxBounds, box: BoxBounds, unit: Int, container: BoxBounds?,
+    ): Boolean {
+        val across = box.left + box.width / 2 >= input.right
+        // The editor's nearest ancestor may not contain the sibling toolbar.
+        // Gemini's extra row is bounded by near(), not by that ancestor.
+        if (across) return container != null || (box.top < input.bottom && box.bottom > input.top)
+        return container != null && corner(input, box, container, unit)
+    }
 
     fun pick(
         input: BoxBounds, buttons: List<SendButton>, unit: Int, hasText: Boolean, complete: Boolean = true,
+        container: BoxBounds? = null,
     ): SendChoice? {
-        if (!hasText) return null
+        if (!hasText || generating(input, buttons, unit)) return null
         val usable = buttons.indices.filter { i ->
             val b = buttons[i]
             b.clickable && b.visible && b.enabled && b.match != SendMatch.BLOCKED && near(input, b.box, unit)
@@ -150,7 +212,14 @@ internal object SendPolicy {
         val known = usable.filter { buttons[it].match == SendMatch.ID || buttons[it].match == SendMatch.LABEL }
         if (known.isEmpty()) {
             if (!complete) return null
-            val index = usable.singleOrNull { toRight(input, buttons[it].box) } ?: return null
+            val right = usable.filter { positional(input, buttons[it].box, unit, container) }
+            val index = right.singleOrNull() ?: container?.let { area ->
+                right.singleOrNull { corner(input, buttons[it].box, area, unit) }
+                    ?: right.singleOrNull {
+                        val box = buttons[it].box
+                        box.left + box.width / 2 in (area.right - unit)..area.right
+                    }
+            } ?: return null
             return SendChoice(index, SendMatch.POSITION)
         }
         val scores = known.associateWith { i ->

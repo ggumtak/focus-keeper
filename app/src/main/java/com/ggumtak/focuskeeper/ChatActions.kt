@@ -19,6 +19,7 @@ private fun AccessibilityNodeInfo.canClick() = isClickable || offers(Accessibili
 
 internal data class SendResult(
     val reason: String, val search: String? = null, val pending: SendAttempt? = null,
+    val failed: Boolean = false,
 )
 
 /** One bounded worker-thread pass. The caller owns the root and closes this pass in finally. */
@@ -46,6 +47,8 @@ internal class ChatActions(
     private var foreignFocus = false
     private var complete = true
     private var composer: BoxBounds? = null
+    private val frames = mutableListOf<BoxBounds>()
+    private val containers = mutableMapOf<Field, BoxBounds?>()
 
     fun scan(sending: Boolean): Boolean {
         if (sending) {
@@ -68,19 +71,25 @@ internal class ChatActions(
             return
         }
         val row = composer
-        if (row != null && depth > 0 && ancestor == null && !node.isFocused) {
-            val bounds = node.box()
-            if (bounds.valid && (bounds.bottom <= row.top || bounds.top >= row.bottom)) return
-        }
+        val bounds = if (sending) node.box() else null
+        if (bounds != null && row != null && depth > 0 && ancestor == null && !node.isFocused &&
+            bounds.valid && !SendPolicy.inBand(row, bounds, unit)
+        ) return
         val own = key.owns(node)
         val editor = node.inputCandidate()
         if (node.isFocused && node.acceptsText() && (!own || !editor)) foreignFocus = true
-        if (editor && own) inputs.add(node)
+        if (editor && own) {
+            inputs.add(node)
+            if (sending && key.app == GEMINI) {
+                val field = node.field()
+                containers[field] = SendPolicy.composerArea(field.bounds, frames, screen, unit)
+            }
+        }
         if (!sending && node.acceptsText()) avoid.add(node)
         var button = ancestor
         if (own && node.isVisibleToUser && !editor && !node.isPassword) {
             if (sending) {
-                if (node.isEnabled && node.canClick()) {
+                if (node.canClick()) {
                     ancestor?.nested = true
                     button = Control(node, ancestor)
                     buttons.add(button)
@@ -107,7 +116,9 @@ internal class ChatActions(
                 continue
             }
             children.add(child)
+            if (bounds != null) frames.add(bounds)
             visit(child, sending, button, depth + 1)
+            if (bounds != null) frames.removeAt(frames.lastIndex)
         }
     }
 
@@ -166,8 +177,9 @@ internal class ChatActions(
 
     private fun candidate(control: Control, input: BoxBounds, refresh: Boolean = false): SendButton? {
         val node = control.node
-        if (control.nested || control.incomplete || (refresh && !node.refresh()) ||
-            !node.usable() || !node.canClick()) return null
+        if ((refresh && !node.refresh()) || !key.owns(node) || !node.isVisibleToUser ||
+            node.inputCandidate() || node.isPassword || !node.canClick()
+        ) return null
         val box = node.box()
         if (!SendPolicy.near(input, box, unit) || !box.clip(screen).valid) return null
         var match = SendMatch.NONE
@@ -182,12 +194,32 @@ internal class ChatActions(
                     return null
                 if (part.inputCandidate() || part.isPassword) return null
                 match = match.merge(SendPolicy.evidence(part.viewIdResourceName, part.contentDescription, part.text))
-                if (match == SendMatch.BLOCKED) return null
+                if (part.canClick()) {
+                    for (action in part.actionList) {
+                        if (action.id == AccessibilityNodeInfo.ACTION_CLICK && action.label != null)
+                            match = match.merge(SendPolicy.evidence(null, action.label, null))
+                    }
+                }
             }
             group = group.parent
         }
-        if (match == SendMatch.NONE && !SendPolicy.toRight(input, box)) return null
-        return SendButton(box, true, true, true, match)
+        if (control.nested && match != SendMatch.STOP) return null
+        return SendButton(box, !control.incomplete, true, node.isEnabled, match)
+    }
+
+    private fun nearby(input: BoxBounds): String {
+        val nodes = buttons.asSequence().map { it.node }
+            .filter { !it.inputCandidate() && !it.isPassword && it.isVisibleToUser && key.owns(it) }
+            .map { it to it.box() }
+            // Include disabled and oversized clickable containers in the report
+            // even though the picker must not act on them.
+            .filter { (_, box) -> SendPolicy.nearbyControl(input, box, unit) && box.clip(screen).valid }
+            .sortedBy { (_, box) -> kotlin.math.abs(box.centerY - input.centerY) +
+                kotlin.math.abs(box.right - input.right) }
+            .map { (node, box) -> SendDiagnostics.control(
+                node.className, node.viewIdResourceName, node.contentDescription, box, node.isEnabled,
+            ) }
+        return SendDiagnostics.nearby(nodes)
     }
 
     private fun otherTextFocus(input: AccessibilityNodeInfo): Boolean {
@@ -205,7 +237,7 @@ internal class ChatActions(
     private fun imeSend(input: AccessibilityNodeInfo): Boolean =
         Build.VERSION.SDK_INT >= 30 && input.isFocused && input.actionList.any {
             it.id == AccessibilityAction.ACTION_IME_ENTER.id &&
-                SendPolicy.imeCandidate(input.field(), screen, it.label)
+                SendPolicy.imeCandidate(input.field(), screen, advertised = true, actionLabel = it.label)
         }
 
     // Every invocation uses a fresh tree. Only geometry and classification survive the delay.
@@ -222,30 +254,40 @@ internal class ChatActions(
         if (prior != null && !prior.field.matches(field) &&
             (prior.field.viewId == null || prior.field.viewId != field.viewId)
         ) return skip(SendIssue.CHANGED)
-        if (!nonEmpty(input)) return if (prior == null) SendResult("입력칸 비어 있음", "후보 0개 · 검색 생략")
-            else SendResult(if (prior.tapped) "탭 후 입력칸 비움 확인" else "전송 후 입력칸 비움 확인")
-        if (prior != null && !prior.canTap)
-            return skip(SendIssue.UNCONFIRMED)
+        val bounds = field.bounds
+        composer = bounds
+        val hasText = nonEmpty(input)
+        if (!hasText && prior != null)
+            return SendResult(if (prior.tapped) "탭 후 입력칸 비움 확인" else "전송 후 입력칸 비움 확인")
         if (!sameSession() || (prior != null && !prior.field.matches(field))) return skip(SendIssue.CHANGED)
 
-        val bounds = field.bounds
         val candidates = buttons.mapNotNull { control -> candidate(control, bounds)?.let { control to it } }
-        val choice = SendPolicy.pick(bounds, candidates.map { it.second }, unit, hasText = true, complete = complete)
-        val count = "후보 ${candidates.size}개" + if (complete) "" else " (일부 탐색)"
+        val observed = candidates.map { it.second }
+        val count = "후보 ${observed.size}개" + if (complete) "" else " (일부 탐색)"
+        if (SendPolicy.generating(bounds, observed, unit)) return skip(SendIssue.GENERATING, count)
+        if (!hasText) return SendResult("입력칸 비어 있음", "$count · 선택 없음")
+        if (prior != null && !prior.canTap) return skip(SendIssue.UNCONFIRMED, count)
+
+        // Only the initial press ranks candidates. A failed click may revalidate
+        // its original target once, never pick a new control or switch to the IME.
+        val choice = if (prior == null) {
+            SendPolicy.pick(bounds, observed, unit, hasText, complete, containers[field])
+        } else {
+            prior.revalidate(field, observed, complete) ?: return skip(SendIssue.CHANGED, count)
+        }
         val target: AccessibilityNodeInfo
         val picked: SendTarget
         if (choice != null) {
             val (control, button) = candidates[choice.index]
             target = control.node
             picked = SendTarget(choice.method, button.box, target.className?.toString() ?: "?")
-            if (prior != null && !prior.canRetry(field, picked)) return skip(SendIssue.CHANGED)
-        } else if (prior != null) {
-            return skip(SendIssue.CHANGED)
-        } else if (candidates.isEmpty() && imeSend(input)) {
+            if (prior != null && !prior.canRetry(field, picked)) return skip(SendIssue.CHANGED, count)
+        } else if (prior == null && imeSend(input)) {
             target = input
             picked = SendTarget(SendMatch.IME, bounds, input.className?.toString() ?: "?")
         } else {
-            return skip(if (candidates.size > 1) SendIssue.AMBIGUOUS else SendIssue.UNAVAILABLE, "$count · 선택 없음")
+            val eligible = observed.count { it.enabled && it.clickable && it.match != SendMatch.BLOCKED }
+            return skip(if (eligible > 1) SendIssue.AMBIGUOUS else SendIssue.UNAVAILABLE, "$count · 선택 없음")
         }
 
         val search = "$count · ${picked.summary()}"
@@ -255,7 +297,9 @@ internal class ChatActions(
         if (!validWindow(point)) return skip(SendIssue.CHANGED, search)
         if (choice != null) {
             val (control, button) = candidates[choice.index]
-            if (candidate(control, bounds, refresh = true) != button) return skip(SendIssue.CHANGED, search)
+            val refreshed = candidate(control, bounds, refresh = true)
+            if (refreshed?.match == SendMatch.STOP) return skip(SendIssue.GENERATING, count)
+            if (refreshed != button) return skip(SendIssue.CHANGED, search)
         }
         if (otherTextFocus(input) || !input.refresh() || !input.usable() ||
             !input.inputCandidate() || input.isPassword || !field.matches(input.field()) || !current()
@@ -281,6 +325,7 @@ internal class ChatActions(
 
     private fun skip(issue: SendIssue, search: String? = null): SendResult {
         Errors.skipped(issue)
-        return SendResult(issue.reason, search)
+        val detail = composer?.let { nearby(it) }
+        return SendResult(issue.reason, listOfNotNull(search, detail).joinToString("\n"), failed = true)
     }
 }

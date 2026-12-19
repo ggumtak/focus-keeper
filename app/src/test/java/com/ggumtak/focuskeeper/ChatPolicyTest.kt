@@ -126,26 +126,32 @@ class ChatPolicyTest {
         assertNull(SendPolicy.pick(input, listOf(inside.copy(match = SendMatch.NONE)), unit, true))
     }
 
-    @Test fun imeRequiresExplicitSendAndAvoidsSearchAndTopFields() {
-        assertTrue(SendPolicy.imeCandidate(field, screen, "Send"))
-        assertTrue(SendPolicy.imeCandidate(field, screen, "전송"))
-        for (label in listOf(null, "", "Search", "Next", "Done", "Enter"))
-            assertFalse(SendPolicy.imeCandidate(field, screen, label))
-        assertFalse(SendPolicy.imeCandidate(field.copy(viewId = "id/search_box"), screen, "Send"))
-        assertFalse(SendPolicy.imeCandidate(field.copy(top = 50, bottom = 100), screen, "Send"))
+    @Test fun imeRequiresAnAdvertisedActionAndRejectsExplicitOtherActions() {
+        assertTrue(SendPolicy.imeCandidate(field, screen, true, "Send"))
+        assertTrue(SendPolicy.imeCandidate(field, screen, true, "전송"))
+        assertTrue(SendPolicy.imeCandidate(field, screen, true, null))
+        assertTrue(SendPolicy.imeCandidate(field, screen, true, ""))
+        assertFalse(SendPolicy.imeCandidate(field, screen, false, "Send"))
+        for (label in listOf("Search", "Next", "Done", "Enter"))
+            assertFalse(SendPolicy.imeCandidate(field, screen, true, label))
+        assertFalse(SendPolicy.imeCandidate(field.copy(viewId = "id/search_box"), screen, true, "Send"))
+        assertFalse(SendPolicy.imeCandidate(field.copy(top = 50, bottom = 100), screen, true, "Send"))
     }
 
-    @Test fun clickResponseCannotByItselfAllowRepeatTapsOrAChangedTarget() {
+    @Test fun onlyOneFailedClickCanRetryItsOriginalControl() {
         val target = SendTarget(SendMatch.LABEL, button.box, "android.widget.Button")
-        for (accepted in listOf(false, true)) {
-            val first = SendAttempt(field, target, accepted)
-            assertTrue(first.canRetry(field, target))
-            assertFalse(first.canRetry(field.copy(left = 150), target))
-            assertFalse(first.canRetry(field, target.copy(method = SendMatch.POSITION)))
-            assertFalse(first.canRetry(field, target.copy(box = target.box.copy(right = 920))))
-            assertFalse(first.copy(tapped = true).canRetry(field, target))
-            assertFalse(first.copy(target = target.copy(method = SendMatch.IME)).canTap)
-        }
+        val first = SendAttempt(field, target, clickAccepted = false)
+        val choice = SendChoice(0, SendMatch.LABEL)
+        assertEquals(choice, first.revalidate(field, listOf(button), true))
+        assertTrue(first.canRetry(field, target))
+        assertFalse(first.canRetry(field.copy(left = 150), target))
+        assertFalse(first.canRetry(field, target.copy(method = SendMatch.POSITION)))
+        assertFalse(first.canRetry(field, target.copy(box = target.box.copy(right = 920))))
+        assertNull(first.revalidate(field, listOf(button.copy(match = SendMatch.BLOCKED)), true))
+        assertNull(first.revalidate(field, listOf(button, button.copy(match = SendMatch.STOP)), true))
+        assertNull(first.copy(tapped = true).revalidate(field, listOf(button), true))
+        assertFalse(first.copy(clickAccepted = true).canTap)
+        assertFalse(first.copy(target = target.copy(method = SendMatch.IME)).canTap)
     }
 
     @Test fun hintsAndMissingOrEmptyTextNeverSend() {

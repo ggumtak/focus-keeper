@@ -3,6 +3,7 @@ package com.ggumtak.focuskeeper
 import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.SystemClock
 import java.io.File
 import java.time.Instant
 
@@ -15,6 +16,7 @@ internal const val USE_CTRL = "scroll_ctrl"
 
 internal enum class SendIssue(val reason: String) {
     INPUT("입력란을 확인할 수 없음"),
+    GENERATING("응답 생성 중"),
     AMBIGUOUS("전송 버튼을 구분할 수 없음"),
     UNAVAILABLE("보내기 버튼 못 찾음"),
     CHANGED("전송 전에 화면이 바뀜"),
@@ -47,6 +49,7 @@ class KeeperApp : Application() {
 // Never serialize exceptions, messages, event objects or node values.
 internal object Errors {
     private lateinit var file: File
+    private val skipLimit = SkipLogLimit()
 
     fun init(context: Context) {
         file = File(context.noBackupFilesDir, "errors.log")
@@ -65,7 +68,9 @@ internal object Errors {
 
     @Synchronized
     fun skipped(issue: SendIssue) {
-        runCatching { append("전송 생략 · ${issue.reason}") }
+        if (skipLimit.allow(issue.reason, SystemClock.elapsedRealtime())) {
+            runCatching { append("전송 생략 · ${issue.reason}") }
+        }
     }
 
     private fun append(detail: String) {

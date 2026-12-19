@@ -42,7 +42,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val shortcuts = ShortcutTracker()
     private val ctrlKeys = CtrlTracker()
     private val inputRevision = AtomicLong()
-    private var pendingSend: Long? = null
+    private var pendingSend: ShortcutHistory.Entry? = null
     private var options = ShortcutSettings()
     private val session = AtomicLong()
     private val screen = object : BroadcastReceiver() {
@@ -223,8 +223,6 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             ctrlKeys.change(device, event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT, down && !event.isCanceled)
             return false
         }
-        // Do not let a delayed fallback send a new draft after more typing.
-        if (down && event.repeatCount == 0) inputRevision.incrementAndGet()
         val key = when (event.keyCode) {
             KeyEvent.KEYCODE_DPAD_UP -> ShortcutKey.UP
             KeyEvent.KEYCODE_DPAD_DOWN -> ShortcutKey.DOWN
@@ -232,8 +230,13 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             KeyEvent.KEYCODE_PAGE_DOWN -> ShortcutKey.PAGE_DOWN
             KeyEvent.KEYCODE_ENTER -> ShortcutKey.ENTER
             KeyEvent.KEYCODE_NUMPAD_ENTER -> ShortcutKey.NUMPAD_ENTER
-            else -> return false
+            else -> ShortcutKey.OTHER
         }
+        // Fold repeats and the paired UP into the original send entry before
+        // touching the input revision, querying the window, or recording a key.
+        if (shortcuts.finishHeldSend(device, key, down)) return true
+        if (down && event.repeatCount == 0) inputRevision.incrementAndGet()
+        if (key == ShortcutKey.OTHER) return false
         val modifiers = ctrlKeys.modifiers(device, KeyEvent.normalizeMetaState(event.metaState))
         val repeat = event.repeatCount > 0
         var pkg: String? = null
@@ -298,11 +301,11 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     }
 
     private data class Command(
-        val key: WindowKey, val shortcut: Shortcut, val ticket: Long?, val stamp: Long,
+        val key: WindowKey, val shortcut: Shortcut, val ticket: ShortcutHistory.Entry?, val stamp: Long,
         val inputStamp: Long, val deadline: Long,
     )
 
-    private fun queueShortcut(key: WindowKey, shortcut: Shortcut, ticket: Long?) {
+    private fun queueShortcut(key: WindowKey, shortcut: Shortcut, ticket: ShortcutHistory.Entry?) {
         val command = Command(key, shortcut, ticket, session.get(), inputRevision.get(),
             now() + if (shortcut == Shortcut.SEND) 2_000L else 550L)
         worker.post { execute(command) }
@@ -312,7 +315,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val key = command.key
         val sending = command.shortcut == Shortcut.SEND
         val ticket = command.ticket
-        fun report(reason: String, search: String? = null) = Diagnostics.history.update(ticket, reason, search)
+        fun report(reason: String, search: String? = null, failed: Boolean = sending) =
+            Diagnostics.history.update(ticket, reason, search, failedSend = failed)
         fun valid() = (prior != null || session.get() == command.stamp) && now() <= command.deadline &&
             (!sending || command.inputStamp == inputRevision.get())
         if (sending && pendingSend != null && ticket != pendingSend) return report("이전 전송 확인 중")
@@ -330,7 +334,10 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 if (sending) {
                     val result = actions.send(memory[key], prior) { session.get() == command.stamp }
                     val failure = prior != null && !prior.clickAccepted && prior.target.method != SendMatch.IME
-                    report(if (failure) "클릭 실패 응답 · ${result.reason}" else result.reason, result.search)
+                    val detail = if (prior != null && result.failed) {
+                        listOfNotNull(prior.target.summary(), result.search).joinToString("\n")
+                    } else result.search
+                    report(if (failure) "클릭 실패 응답 · ${result.reason}" else result.reason, detail, result.failed)
                     val next = result.pending
                     if (next != null) {
                         remember(key, next.field)
@@ -602,7 +609,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         worker.removeCallbacksAndMessages(null)
         worker.post {
             current = null
-            Diagnostics.history.update(pendingSend, "화면 또는 설정 변경")
+            Diagnostics.history.update(pendingSend, "화면 또는 설정 변경", failedSend = true)
             pendingSend = null
             pendingVerification = null
             memory.clear()

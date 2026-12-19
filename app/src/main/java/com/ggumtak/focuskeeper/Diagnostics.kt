@@ -65,10 +65,18 @@ internal object Diagnostics {
         return buildString {
             append("키 필터  요청 ${yes(status.requested)} · 권한 ${yes(status.capable)} · 적용 ${yes(status.applied)}")
             append("\n키 입력 받음: ${yes(status.seen)} (마지막 시각 ${if (time == 0L) "없음" else format(time)})")
-            for (entry in history.snapshot()) {
+            fun show(entry: ShortcutHistory.Entry) {
                 append("\n${format(entry.time)}  ${entry.pkg} · ${entry.key}\n  ${entry.outcome}")
                 entry.search?.let { append("\n  전송 탐색  $it") }
             }
+            val failures = history.failedSends()
+            if (failures.isNotEmpty()) {
+                append("\n\n최근 전송 실패")
+                failures.forEach(::show)
+            }
+            val recent = history.snapshot().filterNot { entry -> failures.any { it.id == entry.id } }
+            if (recent.isNotEmpty()) append("\n\n최근 단축키")
+            recent.forEach(::show)
         }
     }
 

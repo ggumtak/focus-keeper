@@ -82,17 +82,27 @@ internal class ShortcutTracker {
     private data class Held(val window: WindowKey, val shortcut: Shortcut, var next: Long)
     private val held = mutableMapOf<Pair<Int, ShortcutKey>, Held>()
 
+    // Some drivers emit several DOWNs with repeatCount == 0. Once a send is
+    // consumed, only its own UP (or a device/service reset) re-arms that key.
+    fun finishHeldSend(device: Int, key: ShortcutKey, down: Boolean): Boolean {
+        if (!key.enter) return false
+        val slot = device to key
+        if (held[slot]?.shortcut != Shortcut.SEND) return false
+        if (!down) held.remove(slot)
+        return true
+    }
+
     fun handle(
         device: Int, key: ShortcutKey, modifiers: Modifiers, down: Boolean, repeat: Boolean,
         now: Long, settings: ShortcutSettings, foreground: () -> WindowKey?,
         dispatch: (WindowKey, Shortcut) -> Unit,
     ): Boolean {
         if (key == ShortcutKey.OTHER) return false
+        if (finishHeldSend(device, key, down)) return true
         val slot = device to key
         // The modifier can be released before the main key.
         if (!down) return held.remove(slot) != null
         if (!repeat) held.remove(slot)
-        if (repeat && held[slot]?.shortcut == Shortcut.SEND) return true
         val action = settings.match(key, modifiers) ?: return false
         if (repeat) {
             val press = held[slot] ?: return false
