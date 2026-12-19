@@ -60,7 +60,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.sqrt
 
 internal data class InstalledApp(
-    val id: String, val label: String, val icon: ImageBitmap?, val source: String,
+    val id: String, val label: String, val icon: ImageBitmap?, val source: String, val defaultSelected: Boolean,
 )
 
 // Retain only the current launcher snapshot. Limit the whole set of ARGB thumbnails
@@ -72,7 +72,8 @@ private fun Context.launchers(previous: List<InstalledApp>?): List<InstalledApp>
     val pm = packageManager
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
     val entries = pm.queryIntentActivities(intent, 0)
-        .distinctBy { it.activityInfo.packageName }
+        .sortedBy { it.activityInfo.packageName != GEMINI }
+        .distinctBy { AppAliases.canonical(it.activityInfo.packageName) }
         .filter { it.activityInfo.packageName != packageName }
     val cached = previous.orEmpty().associateBy { it.id }
     val maxPixels = ICON_BYTES / 4 / entries.size.coerceAtLeast(1)
@@ -80,17 +81,18 @@ private fun Context.launchers(previous: List<InstalledApp>?): List<InstalledApp>
         .coerceAtLeast(1)
     return entries.map { entry ->
         val activity = entry.activityInfo
-        val id = activity.packageName
+        val id = AppAliases.canonical(activity.packageName)
         val source = "${activity.applicationInfo.sourceDir}/${activity.name}"
         val old = cached[id]
         if (old != null && old.source == source && (old.icon?.width ?: 0) <= size) {
             return@map old
         }
-        val label = runCatching { entry.loadLabel(pm).toString() }.getOrDefault(id)
+        val label = if (id == GEMINI) "Gemini · Google (검색 포함)"
+            else runCatching { entry.loadLabel(pm).toString() }.getOrDefault(id)
         val icon = runCatching {
             entry.loadIcon(pm).toBitmap(size, size, Bitmap.Config.ARGB_8888).asImageBitmap()
         }.getOrNull()
-        InstalledApp(id, label, icon, source)
+        InstalledApp(id, label, icon, source, activity.packageName == GEMINI)
     }.sortedBy { it.label.lowercase() }
 }
 
@@ -200,7 +202,7 @@ class MainActivity : ComponentActivity() {
             ) {
                 Box(Modifier.widthIn(max = 680.dp).fillMaxWidth()) {
                     if (info) {
-                        val selected = settings.selected
+                        val selected = settings.selected(apps?.any { it.defaultSelected } == true)
                         InfoScreen(lifecycle, keyboard, apps?.count { it.id in selected } ?: selected.size)
                     } else SettingsScreen(enabled, keyboard, apps, listState, search) { search = it }
                 }

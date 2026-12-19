@@ -2,6 +2,7 @@ package com.ggumtak.focuskeeper
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
+import android.graphics.Region
 import android.os.Build
 import android.text.InputType
 import android.view.accessibility.AccessibilityNodeInfo
@@ -36,42 +37,143 @@ internal fun AccessibilityNodeInfo.field(): Field {
     )
 }
 
-@Suppress("DEPRECATION")
-internal fun AccessibilityService.foregroundWidth(key: WindowKey): Int? {
-    val list = windows ?: return null
-    try {
-        val front = list.firstOrNull { it.id == key.id } ?: return null
-        if (front.hasParentWindow() || front.isInPictureInPictureMode) return null
-        val metrics = resources.displayMetrics
-        val policy = WindowPolicy(metrics.widthPixels, metrics.heightPixels, (64 * metrics.density).toInt())
-        return policy.foregroundWidth(key.id, list.map { window ->
-            val type = when (window.type) {
-                AccessibilityWindowInfo.TYPE_APPLICATION -> SurfaceType.APP
-                AccessibilityWindowInfo.TYPE_SYSTEM -> SurfaceType.SYSTEM
-                else -> SurfaceType.OTHER
-            }
-            val bounds = Rect()
+internal fun WindowKey.owns(node: AccessibilityNodeInfo) = owns(node.packageName?.toString(), node.windowId)
+
+/** Caller releases root. Physical gestures also need an unobstructed path, independently
+ * of whether accessibility actions can address the underlying window directly. */
+internal class Foreground(
+    val key: WindowKey,
+    val width: Int,
+    val root: AccessibilityNodeInfo,
+    val pathClear: Boolean,
+)
+
+private fun clearPath(
+    path: BoxBounds,
+    key: WindowKey,
+    windows: List<AccessibilityWindowInfo>,
+): Boolean {
+    val layer = windows.firstOrNull { it.id == key.id }?.layer ?: Int.MIN_VALUE
+    val rect = Rect(path.left, path.top, path.right, path.bottom)
+    // A window's enclosing rectangle can cover the screen while its actual
+    // touchable region (e.g. the two system bars) leaves the composer free.
+    val region = Region()
+    val bounds = Rect()
+    return windows.none { window ->
+        if (window.id == key.id || window.layer < layer) return@none false
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.getRegionInScreen(region)
+            region.op(rect, Region.Op.INTERSECT)
+        } else {
             window.getBoundsInScreen(bounds)
+            Rect.intersects(bounds, rect)
+        }
+    }
+}
+
+private fun AccessibilityWindowInfo.kind(): SurfaceType = when (type) {
+    AccessibilityWindowInfo.TYPE_APPLICATION -> SurfaceType.APPLICATION
+    AccessibilityWindowInfo.TYPE_SYSTEM -> SurfaceType.SYSTEM
+    AccessibilityWindowInfo.TYPE_INPUT_METHOD -> SurfaceType.INPUT_METHOD
+    AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> SurfaceType.ACCESSIBILITY_OVERLAY
+    AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> SurfaceType.SPLIT_SCREEN_DIVIDER
+    else -> if (Build.VERSION.SDK_INT >= 33 && type == AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY)
+        SurfaceType.MAGNIFICATION_OVERLAY else SurfaceType.OTHER
+}
+
+private fun AccessibilityNodeInfo.hasPopupEditor(): Boolean {
+    var remaining = 160
+    fun visit(node: AccessibilityNodeInfo, depth: Int): Boolean {
+        if (node.isVisibleToUser && node.isEnabled && (node.isFocusable || node.isFocused) &&
+            node.inputCandidate()
+        ) return true
+        if (depth >= 32) return false
+        for (i in node.childCount - 1 downTo 0) {
+            if (--remaining < 0) break
+            val child = node.getChild(i) ?: continue
+            try {
+                if (visit(child, depth + 1)) return true
+            } finally {
+                child.release()
+            }
+        }
+        return false
+    }
+    return visit(this, 0)
+}
+
+@Suppress("DEPRECATION")
+internal fun AccessibilityService.resolveWindow(
+    selected: Set<String>,
+    hint: WindowKey? = null,
+    path: BoxBounds? = null,
+    locked: Boolean = false,
+    onBlocked: ((String) -> Unit)? = null,
+): Foreground? {
+    val list = windows.orEmpty()
+    val roots = mutableMapOf<Int, AccessibilityNodeInfo?>()
+    var retained: AccessibilityNodeInfo? = null
+    try {
+        // Active may be a popup. Keep the individual application roots available
+        // until policy has decided which window actually contains the composer.
+        val active = if (locked) null else rootInActiveWindow
+        if (active != null) roots[active.windowId] = active
+        val fallback = active?.let { node ->
+            node.packageName?.toString()?.let { WindowKey(AppAliases.canonical(it), node.windowId) }
+        }
+        fun readRoot(window: AccessibilityWindowInfo): AccessibilityNodeInfo? {
+            if (window.id !in roots) {
+                roots[window.id] = if (Build.VERSION.SDK_INT >= 33) window.getRoot(0) else window.root
+            }
+            return roots[window.id]
+        }
+        val surfaces = list.map { window ->
+            val type = window.kind()
+            val rect = Rect()
+            window.getBoundsInScreen(rect)
+            val pkg = if (!locked && type == SurfaceType.APPLICATION && !window.isInPictureInPictureMode)
+                readRoot(window)?.packageName?.toString() else null
             WindowSurface(
                 window.id, window.layer, type, window.isActive, window.isFocused,
-                bounds.left, bounds.top, bounds.right, bounds.bottom,
+                BoxBounds(rect.left, rect.top, rect.right, rect.bottom), pkg, window.isInPictureInPictureMode,
             )
-        })
+        }
+        val metrics = resources.displayMetrics
+        val policy = WindowPolicy(metrics.widthPixels, metrics.heightPixels, (64 * metrics.density).toInt())
+        val decision = policy.resolve(selected, surfaces, fallback, hint, locked) {
+            roots[it.id]?.hasPopupEditor() == true
+        }
+        when (decision) {
+            WindowDecision.Unavailable -> return null
+            is WindowDecision.Block -> {
+                if (onBlocked != null) {
+                    // Resolve decoration package names only for an actual blocked report.
+                    fun describe(w: WindowSurface): WindowSurface {
+                        if (w.pkg != null) return w
+                        val window = list.firstOrNull { it.id == w.id } ?: return w
+                        return w.copy(pkg = readRoot(window)?.packageName?.toString())
+                    }
+                    val block = decision.copy(window = decision.window?.let(::describe))
+                    onBlocked(block.report(surfaces.take(8).map(::describe)))
+                }
+                return null
+            }
+            is WindowDecision.Allow -> {
+                val root = roots[decision.key.id] ?: return null
+                if (!decision.key.owns(root)) return null
+                val clear = path == null || clearPath(path, decision.key, list)
+                retained = root
+                return Foreground(decision.key, decision.width, root, clear)
+            }
+        }
     } finally {
+        roots.values.forEach { if (it !== retained) it?.release() }
         list.forEach { it.recycle() }
     }
 }
 
-@Suppress("DEPRECATION")
-private fun AccessibilityWindowInfo.hasParentWindow(): Boolean {
-    val window = parent ?: return false
-    window.recycle()
-    return true
-}
-
 internal fun AccessibilityNodeInfo.stillInput(key: WindowKey, expected: Field): Boolean =
-    refresh() && inputCandidate() && isEnabled && isVisibleToUser && windowId == key.id &&
-        packageName?.toString() == key.app && expected.matches(field())
+    refresh() && inputCandidate() && isEnabled && isVisibleToUser && key.owns(this) && expected.matches(field())
 
 /** Returned parent belongs to the caller. Never climb past a different clickable control. */
 internal fun AccessibilityNodeInfo.inputParent(key: WindowKey, field: Field): AccessibilityNodeInfo? {
@@ -80,7 +182,7 @@ internal fun AccessibilityNodeInfo.inputParent(key: WindowKey, field: Field): Ac
         val node = ancestor ?: return null
         var keep = false
         try {
-            if (node.windowId != key.id || node.packageName?.toString() != key.app) return null
+            if (!key.owns(node)) return null
             if (node.isClickable) {
                 keep = node.isEnabled && node.isVisibleToUser &&
                     InputSafety.sameArea(field.bounds, node.field().bounds)
@@ -117,10 +219,25 @@ internal class InputScan(private val key: WindowKey, private val current: () -> 
         }
     }
 
+    private fun describe(node: AccessibilityNodeInfo): String {
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        return "${node.className ?: "?"} [${rect.left},${rect.top}][${rect.right},${rect.bottom}]"
+    }
+
+    fun report(picked: AccessibilityNodeInfo?) {
+        val count = "${candidates.size}개" + if (complete) "" else " 이상 (탐색 미완료)"
+        Diagnostics.searched("후보 $count · 선택 " + (picked?.let(::describe) ?: "없음"))
+    }
+
     private fun observe(node: AccessibilityNodeInfo) {
         if (node.acceptsText()) {
             textFocused = true
-            if (node.inputCandidate() && node.packageName?.toString() == key.app) remembered = node.field()
+            if (node.inputCandidate() && key.owns(node)) {
+                remembered = node.field()
+                val seen = candidates.size + if (candidates.any { it.second == node }) 0 else 1
+                Diagnostics.searched("후보 ${seen}개 확인 · 포커스 유지 " + describe(node))
+            } else Diagnostics.searched("다른 입력란에 포커스 · 선택 없음")
         }
     }
 
@@ -131,7 +248,7 @@ internal class InputScan(private val key: WindowKey, private val current: () -> 
             complete = false
             return
         }
-        if (node.inputCandidate() && node.packageName?.toString() == key.app && node.windowId == key.id) {
+        if (node.inputCandidate() && key.owns(node)) {
             if (node.isEnabled && node.isVisibleToUser || node.refresh()) {
                 candidates.add(node.field() to node)
             }

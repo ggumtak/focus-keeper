@@ -39,7 +39,8 @@ internal object Diagnostics {
     @Volatile var filter = "연결 대기"
     @Volatile var activeCount = 0
     @Volatile var serviceKeyboard = false
-    @Volatile var host: String? = null
+    @Volatile private var lastBlock: Note? = null
+    @Volatile private var search: Note? = null
     @Volatile private var event: Note? = null
     @Volatile private var check: Note? = null
     @Volatile private var result: Note? = null
@@ -51,6 +52,14 @@ internal object Diagnostics {
         check = note
         if (inApp) lastInApp = note
     }
+    fun blocked(detail: String) {
+        val note = Note(detail)
+        lastBlock = note
+        check = Note(detail.substringBefore(" · "), note.time)
+    }
+
+    fun searched(detail: String) { search = Note(detail) }
+
     fun acted(action: Action, success: Boolean) {
         val note = Note(action.label + if (success) " 성공" else " 실패")
         check = note
@@ -69,10 +78,11 @@ internal object Diagnostics {
         if (connected && keyboard.detected != serviceKeyboard) "서비스 키보드 감지 상태 불일치" else null,
         "선택한 앱  ${selected}개 · 적용 ${activeCount}개",
         "이벤트 필터  $filter",
-        host,
         "마지막 이벤트  " + display(event),
         "마지막 확인  " + display(check),
         lastInApp?.takeIf { it != check && it != result }?.let { "앱에서 확인  " + display(it) },
+        search?.let { "입력란 탐색  " + display(it) },
+        lastBlock?.let { "최근 차단  " + display(it) },
         "마지막 동작  " + display(result),
         "최근 1분 시도  ${attempts.count(SystemClock.elapsedRealtime())}회",
     ).joinToString("\n")

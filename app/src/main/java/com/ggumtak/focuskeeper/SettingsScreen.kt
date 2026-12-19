@@ -175,7 +175,7 @@ private class AppChoice(val app: InstalledApp, initial: Boolean) {
 
 // The set is a snapshot for the next search, not observable state for the list.
 private class AppChoices(apps: List<InstalledApp>, private val prefs: SharedPreferences) {
-    private var selected = prefs.selected
+    private var selected = prefs.selected(apps.any { it.defaultSelected })
     private val rows = apps.map { AppChoice(it, it.id in selected) }
     var count by mutableIntStateOf(rows.count { it.app.id in selected })
         private set
@@ -183,7 +183,8 @@ private class AppChoices(apps: List<InstalledApp>, private val prefs: SharedPref
     fun visible(search: String): List<AppChoice> {
         val query = search.trim()
         val (enabled, others) = rows.filter {
-            it.app.label.contains(query, ignoreCase = true) || it.app.id.contains(query, ignoreCase = true)
+            it.app.label.contains(query, ignoreCase = true) || AppAliases.matches(it.app.id, query) ||
+                (it.app.id == GEMINI && ("제미나이".contains(query) || "구글".contains(query)))
         }.partition { it.app.id in selected }
         return enabled + others
     }

@@ -42,9 +42,6 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val shortcuts = ShortcutTracker()
     private var options = ShortcutSettings()
     private val session = AtomicLong()
-    @Volatile private var dialog: WindowKey? = null
-    @Volatile private var popupUntil = 0L
-    @Volatile private var hosted: WindowKey? = null
     private val screen = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SCREEN_OFF) {
@@ -61,13 +58,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var pendingVerification: Pair<WindowKey, Action>? = null
     private val memory = linkedMapOf<WindowKey, Field>()
     private val cycle = FocusCycle()
-    // One settling check after a transient popup; never reschedule it while blocked.
-    private val afterPopup = Runnable {
-        guarded {
-            val active = shortcutWindow() ?: return@guarded
-            accept(active, Change.WINDOW, now())
-        }
-    }
+    private var retryMissing = true
     private val runCheck = Runnable {
         guarded {
             val key = current ?: return@guarded
@@ -106,8 +97,6 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val version = configVersion.incrementAndGet()
         Diagnostics.filter = "설정 중"
         Diagnostics.activeCount = 0
-        Diagnostics.host = null
-        hosted = null
         packages = emptySet()
         cancelPending()
         configuration.removeCallbacksAndMessages(null)
@@ -117,13 +106,10 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     @Suppress("DEPRECATION")
     private fun enabledPackages(): Set<String> {
         if (!settings.getBoolean(MASTER, true)) return emptySet()
-        val selected = settings.selected
-        if (selected.isEmpty()) return emptySet()
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        return packageManager.queryIntentActivities(launcher, 0).asSequence()
-            .map { it.activityInfo.packageName }
-            .filter { it in selected }
-            .toSet()
+        val installed = packageManager.queryIntentActivities(launcher, 0)
+            .mapTo(mutableSetOf()) { it.activityInfo.packageName }
+        return settings.selected(GEMINI in installed).intersect(AppAliases.normalize(installed))
     }
 
     private fun applyConfiguration(version: Long) {
@@ -142,7 +128,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (version != configVersion.get()) return
             val info = requireNotNull(serviceInfo)
             // Null or an empty package filter means "all" on Android.
-            val subscriptions = if (GEMINI in enabled) enabled + GOOGLE_HOST else enabled
+            val subscriptions = AppAliases.expand(enabled)
             info.packageNames = subscriptions.ifEmpty { setOf(packageName) }.toTypedArray()
             info.flags = info.flags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
                 AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
@@ -248,19 +234,21 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     }
 
     // Package filters restrict accessibility events, not global key callbacks. Only exact
-    // shortcut candidates reach this synchronous check. Tree traversal stays on the worker.
+    // shortcut candidates reach this check. Resolve again on the worker before acting.
     private fun shortcutWindow(): WindowKey? {
         if (packages.isEmpty() || (keyboardOnly && !attached) || !power.isInteractive ||
             keyguard.isKeyguardLocked
         ) return null
-        val root = rootInActiveWindow ?: return null
-        try {
-            val app = root.packageName?.toString() ?: return null
-            val key = WindowKey(app, root.windowId)
-            return key.takeIf { available(it) && foregroundWidth(it) != null }
-        } finally {
-            root.release()
-        }
+        val front = resolveWindow(packages) ?: return null
+        front.root.release()
+        return front.key.takeIf { available(it) }
+    }
+
+    private fun stillForeground(key: WindowKey, path: BoxBounds? = null): Boolean {
+        if (!available(key)) return false
+        val front = resolveWindow(packages, key, path, onBlocked = Diagnostics::blocked) ?: return false
+        front.root.release()
+        return front.key == key && front.pathClear && available(key)
     }
 
     private fun queueShortcut(key: WindowKey, command: Shortcut) {
@@ -268,17 +256,16 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val deadline = now() + if (command == Shortcut.SEND) 1_200L else 550L
         worker.post {
             guarded {
-                if (stamp != session.get() || now() > deadline || !available(key) ||
-                    foregroundWidth(key) == null
-                ) return@guarded
-                val root = rootInActiveWindow ?: return@guarded
+                if (stamp != session.get() || now() > deadline || !available(key)) return@guarded
+                val front = resolveWindow(packages, key, onBlocked = Diagnostics::blocked) ?: return@guarded
+                val root = front.root
                 val actions = ChatActions(
                     this, key, root,
-                    current = { stamp == session.get() && now() <= deadline && !blockedByDialog(key) },
-                    available = { available(key) },
+                    current = { stamp == session.get() && now() <= deadline },
+                    available = { path -> stillForeground(key, path) },
                 )
                 try {
-                    if (root.windowId != key.id || root.packageName?.toString() != key.app) return@guarded
+                    if (front.key != key) return@guarded
                     val sending = command == Shortcut.SEND
                     if (!actions.scan(sending)) {
                         if (sending) Errors.skipped(SendIssue.CHANGED)
@@ -306,73 +293,37 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         }
     }
 
-    private fun blockedByDialog(key: WindowKey) = dialog == key && now() < popupUntil
-
-    private fun selected(key: WindowKey): Boolean =
-        key.app in packages || (GEMINI in packages && hosted == key)
+    private fun selected(key: WindowKey) = key.app in packages
 
     private fun wakeForeground() {
         if (packages.isEmpty()) return
         worker.post {
             guarded {
                 if (!power.isInteractive || keyguard.isKeyguardLocked) return@guarded
-                val root = rootInActiveWindow ?: return@guarded
-                try {
-                    val app = root.packageName?.toString() ?: return@guarded
-                    val key = WindowKey(app, root.windowId)
-                    if (selected(key)) accept(key, Change.WINDOW, now())
-                } finally {
-                    root.release()
-                }
+                val front = resolveWindow(packages) ?: return@guarded
+                front.root.release()
+                accept(front.key, Change.WINDOW, now())
             }
         }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         val app = event.packageName?.toString() ?: return
-        val host = app == GOOGLE_HOST && GEMINI in packages && app !in packages
-        if (app !in packages && !host) return
+        val owner = AppAliases.canonical(app)
+        if (owner !in packages) return
         val change = when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> Change.WINDOW
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> Change.CONTENT
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> Change.FOCUS
             else -> return
         }
-        val key = WindowKey(app, event.windowId)
-        val type = if (change == Change.WINDOW) event.className?.toString().orEmpty() else ""
-        if (host) {
-            // Some Gemini launchers redirect to the Google app. A general Google
-            // window must never inherit permission merely from the launcher package.
-            if (change == Change.WINDOW && key.id >= 0) {
-                if (isGeminiActivity(type)) hosted = key
-                else if (key != hosted || type.endsWith("Activity")) hosted = null
-            }
-            if (hosted != key) {
-                Diagnostics.host = "Google 창 · Gemini 여부 미확인"
-                return
-            }
-            Diagnostics.host = "Gemini 호스트 확인"
-        } else Diagnostics.host = null
+        val key = WindowKey(owner, event.windowId)
         Diagnostics.received(app)
         if (keyboardOnly && !attached) {
             Diagnostics.checked("키보드 없음")
             return
         }
-        if (key.id < 0) {
-            wakeForeground()
-            return
-        }
-        if (change == Change.WINDOW) {
-            session.incrementAndGet()
-            // A popup can use its host's window ID and disappear without a second
-            // state event. Actual overlay windows are independently checked on every pass.
-            popupUntil = when {
-                type.contains("Dialog", true) -> Long.MAX_VALUE
-                type.contains("PopupWindow", true) -> now() + 1_200L
-                else -> 0L
-            }
-            dialog = if (popupUntil == 0L) null else key
-        }
+        if (change == Change.WINDOW) session.incrementAndGet()
         val time = now()
         worker.post { guarded { accept(key, change, time) } }
     }
@@ -383,19 +334,23 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             Diagnostics.checked("키보드 없음")
             return
         }
-        if (current != key) pendingVerification = null
-        current = key
+        // Popup and host events may alternate during streaming. Debounce by
+        // logical owner and bind to the actual window at inspection time.
+        val hint = current?.takeIf { it.app == key.app } ?: key
+        if (current != hint) pendingVerification = null
+        current = hint
+        retryMissing = true
         scheduledRevision = revision.get()
-        cycle.event(key, change, time)
+        cycle.event(hint, change, time)
         if (change == Change.FOCUS) rememberFocused(key)
         schedule()
     }
 
     private fun rememberFocused(key: WindowKey) {
-        if (!available(key) || foregroundWidth(key) == null) return
+        if (!available(key)) return
         val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
         try {
-            if (node.windowId == key.id && node.packageName?.toString() == key.app && node.inputCandidate()) {
+            if (key.owns(node) && node.inputCandidate()) {
                 remember(key, node.field())
             }
         } finally {
@@ -415,7 +370,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         keyboard = attached,
         interactive = power.isInteractive,
         locked = keyguard.isKeyguardLocked,
-        foreground = !blockedByDialog(key),
+        foreground = true,
         textFocused = focused,
     )
 
@@ -439,36 +394,38 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         cycle.focused()
     }
 
-    private fun inspect(key: WindowKey, ticket: Long) {
-        if (!power.isInteractive || keyguard.isKeyguardLocked) return stop("화면 꺼짐 또는 잠김")
-        if (!selected(key)) return stop("선택 해제")
+    private fun inspect(hint: WindowKey, ticket: Long) {
+        if (!power.isInteractive) return stop("화면 꺼짐")
+        if (!selected(hint)) return stop("선택 해제")
         if (keyboardOnly && !attached) return stop("키보드 없음")
-        val width = foregroundWidth(key)
-        if (width == null || blockedByDialog(key)) {
-            // A popup event can outlive the popup. Resolve the actual host once.
-            stop(if (blockedByDialog(key)) "대화상자 표시 중" else "다른 창이 위에 있음")
-            val active = shortcutWindow()
-            if (active != null && active != key) {
-                accept(active, Change.WINDOW, now())
-            } else if (active == null && selected(key)) {
-                val host = rootInActiveWindow ?: return
-                try {
-                    if (host.packageName?.toString() == key.app && host.windowId == key.id) {
-                        worker.removeCallbacks(afterPopup)
-                        worker.postDelayed(afterPopup, 1_500L)
-                    }
-                } finally {
-                    host.release()
+        var blocked = false
+        val front = resolveWindow(packages, hint, locked = keyguard.isKeyguardLocked) {
+            blocked = true
+            Diagnostics.blocked(it)
+        }
+        if (front == null) {
+            pendingVerification = null
+            cycle.pause()
+            if (!blocked) {
+                Diagnostics.checked("활성 창 정보 없음", inApp = false)
+                // A window transition may briefly leave both root sources empty.
+                if (retryMissing) {
+                    retryMissing = false
+                    cycle.recheck(now())
                 }
             }
             return
         }
-        worker.removeCallbacks(afterPopup)
-        val root = rootInActiveWindow ?: return waitForInput("활성 창 정보 없음")
+        val key = front.key
+        val root = front.root
         val scan = InputScan(key) { ticket == revision.get() }
         try {
-            if (root.windowId != key.id || root.packageName?.toString() != key.app) {
-                return stop("활성 앱 또는 창 변경")
+            if (key != hint) {
+                current = key
+                pendingVerification = null
+                cycle.reset(key)
+                cycle.event(key, Change.WINDOW, now())
+                return
             }
             if (!root.refresh()) return waitForInput("화면 갱신 중")
             if (scan.checkFocus(root)) return foundFocus(key, scan.remembered)
@@ -478,7 +435,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (scan.textFocused) return foundFocus(key, scan.remembered)
             pendingVerification = null
 
-            val node = scan.best(memory[key], width) ?: return waitForInput(scan.missingReason(), true)
+            val node = scan.best(memory[key], front.width)
+            scan.report(node)
+            if (node == null) return waitForInput(scan.missingReason(), true)
             val field = node.field()
             if (!node.stillInput(key, field)) return waitForInput("입력칸 변경 중", true)
             if (node.isFocused) return foundFocus(key, node.field())
@@ -494,9 +453,24 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     Diagnostics.checked("재시도 대기")
                     return
                 }
-                if (foregroundWidth(key) == null || !available(key) || ticket != revision.get()) {
-                    return stop("창 또는 설정 변경")
+                val path = if (action == Action.TAP) {
+                    val x = field.left + field.width / 2
+                    val y = field.bounds.centerY
+                    BoxBounds(x, y, x + 1, y + 1)
+                } else null
+                if (ticket != revision.get() || !available(key)) return stop("창 또는 설정 변경")
+                val latest = resolveWindow(packages, key, path) {
+                    blocked = true
+                    Diagnostics.blocked(it)
                 }
+                if (latest == null) {
+                    if (!blocked) return waitForInput("활성 창 정보 없음")
+                    pendingVerification = null
+                    return cycle.pause()
+                }
+                latest.root.release()
+                if (latest.key != key) return stop("활성 창 변경")
+                if (!latest.pathClear) return waitForInput("탭 위치 가려짐")
                 if (!node.stillInput(key, field)) return waitForInput("입력칸 변경 중", true)
                 if (node.isFocused) return foundFocus(key, node.field())
                 if (scan.checkFocus(root)) return foundFocus(key, scan.remembered)
@@ -504,13 +478,10 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     return waitForInput("입력칸 여부 불확실")
                 }
                 if (action == Action.PARENT && (parent == null || !parent.refresh() || !parent.isClickable ||
-                    !parent.isEnabled || !parent.isVisibleToUser || parent.windowId != key.id ||
-                    parent.packageName?.toString() != key.app ||
+                    !parent.isEnabled || !parent.isVisibleToUser || !key.owns(parent) ||
                     !InputSafety.sameArea(field.bounds, parent.field().bounds))
                 ) return waitForInput("상위 입력칸 변경")
-                if (action == Action.TAP && (!node.strongInput() || node.isPassword || !canTap ||
-                        foregroundWidth(key) == null)
-                ) {
+                if (action == Action.TAP && (!node.strongInput() || node.isPassword || !canTap)) {
                     return waitForInput("탭 위치 불확실")
                 }
                 if (ticket != revision.get() || !available(key)) return stop("창 또는 설정 변경")
@@ -575,7 +546,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             Diagnostics.checked("서비스 오류")
             worker.removeCallbacks(runCheck)
             val key = current
-            val retry = key != null && runCatching { available(key) && foregroundWidth(key) != null }.getOrDefault(false)
+            val retry = key != null && runCatching { stillForeground(key) }.getOrDefault(false)
             if (retry) {
                 cycle.recheck(now())
                 schedule()

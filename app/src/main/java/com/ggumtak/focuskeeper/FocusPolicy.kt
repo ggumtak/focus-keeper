@@ -1,13 +1,5 @@
 package com.ggumtak.focuskeeper
 
-internal const val GOOGLE_HOST = "com.google.android.googlequicksearchbox"
-
-private val geminiClass = Regex("""(?:^|[.$])(?:bard|gemini)(?:[.$]|[A-Z]|$)""")
-internal fun isGeminiActivity(name: String): Boolean = name.endsWith("Activity") &&
-    geminiClass.containsMatchIn(name.replace("Gemini", "gemini").replace("Bard", "bard"))
-
-internal data class WindowKey(val app: String, val id: Int)
-
 internal data class Field(
     val viewId: String?,
     val left: Int,

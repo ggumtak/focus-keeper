@@ -142,12 +142,4 @@ class FocusCycleTest {
         assertFalse(InputSafety.safeTap(composer.copy(top = 1770, bottom = 1820), screen, 60))
         assertFalse(InputSafety.safeTap(screen, screen, 60))
     }
-
-    @Test fun googleHostRequiresGeminiSpecificActivity() {
-        assertTrue(isGeminiActivity("com.google.android.apps.bard.MainActivity"))
-        assertTrue(isGeminiActivity("com.google.example.GeminiActivity"))
-        assertFalse(isGeminiActivity("com.google.search.SearchActivity"))
-        assertFalse(isGeminiActivity("android.widget.EditText"))
-        assertFalse(isGeminiActivity("com.google.example.BardView"))
-    }
 }

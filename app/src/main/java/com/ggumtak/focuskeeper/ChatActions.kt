@@ -22,7 +22,7 @@ internal class ChatActions(
     private val key: WindowKey,
     private val root: AccessibilityNodeInfo,
     private val current: () -> Boolean,
-    private val available: () -> Boolean,
+    private val available: (BoxBounds?) -> Boolean,
 ) {
     private val metrics = service.resources.displayMetrics
     private val unit = (48 * metrics.density).toInt().coerceAtLeast(1)
@@ -35,7 +35,7 @@ internal class ChatActions(
 
     fun scan(sending: Boolean, node: AccessibilityNodeInfo = root, depth: Int = 0): Boolean {
         if (depth > 48 || !current()) return false
-        val own = node.windowId == key.id && node.packageName?.toString() == key.app
+        val own = key.owns(node)
         if (node.isFocused && node.acceptsText() && (!own || !node.isEditable)) foreignFocus = true
         if (node.isEditable && own) inputs.add(node)
         if (!sending && node.acceptsText()) avoid.add(node)
@@ -60,11 +60,9 @@ internal class ChatActions(
         controls.clear()
     }
 
-    private fun validWindow() =
-        current() && service.foregroundWidth(key) != null && available() && current()
+    private fun validWindow(path: BoxBounds? = null) = current() && available(path) && current()
 
-    private fun AccessibilityNodeInfo.usable() = windowId == key.id &&
-        packageName?.toString() == key.app && isVisibleToUser && isEnabled
+    private fun AccessibilityNodeInfo.usable() = key.owns(this) && isVisibleToUser && isEnabled
 
     fun focusedField(): Field? = inputs.singleOrNull { it.isFocused }?.field()
 
@@ -102,7 +100,8 @@ internal class ChatActions(
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, if (page) 300L else 255L))
             .build()
-        return validWindow() && service.dispatchGesture(gesture, null, null)
+        val area = BoxBounds(swipe.x, minOf(swipe.fromY, swipe.toY), swipe.x + 1, maxOf(swipe.fromY, swipe.toY) + 1)
+        return validWindow(area) && service.dispatchGesture(gesture, null, null)
     }
 
     private fun button(node: AccessibilityNodeInfo, input: BoxBounds): SendButton? {

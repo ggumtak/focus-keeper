@@ -6,7 +6,6 @@ import android.content.SharedPreferences
 import java.io.File
 import java.time.Instant
 
-internal const val GEMINI = "com.google.android.apps.bard"
 internal const val MASTER = "master"
 internal const val KEYBOARD = "keyboard"
 internal const val APPS = "apps"
@@ -25,8 +24,9 @@ internal enum class SendIssue(val reason: String) {
 internal val Context.settings: SharedPreferences
     get() = getSharedPreferences("settings", Context.MODE_PRIVATE)
 
-internal val SharedPreferences.selected: Set<String>
-    get() = getStringSet(APPS, null)?.toSet() ?: setOf(GEMINI)
+internal fun SharedPreferences.selected(geminiInstalled: Boolean): Set<String> =
+    getStringSet(APPS, null)?.let(AppAliases::normalize)
+        ?: if (geminiInstalled) setOf(GEMINI) else emptySet()
 
 class KeeperApp : Application() {
     override fun onCreate() {
