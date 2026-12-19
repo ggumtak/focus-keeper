@@ -81,6 +81,20 @@ class FocusCycleTest {
         assertNull(cycle.due)
     }
 
+    @Test fun scrollCancelsPendingClickAndRestoresWithFocusOnly() {
+        cycle.event(window, Change.WINDOW, 0)
+        assertEquals(Action.FOCUS, cycle.takeAction(input, 400))
+        cycle.afterScroll(window, 500)
+        cycle.event(window, Change.CONTENT, 750)
+        assertNull(cycle.takeAction(input, 950))
+        assertEquals(Action.FOCUS, cycle.takeAction(input, 1150))
+        cycle.event(window, Change.CONTENT, 1200)
+        assertNull(cycle.takeAction(input, 1700))
+        cycle.event(window, Change.CONTENT, 3000)
+        assertEquals(Action.FOCUS, cycle.takeAction(input, 3400))
+        assertEquals(Action.CLICK, cycle.takeAction(input, 3800))
+    }
+
     @Test fun pauseAndResetCancelWork() {
         cycle.event(window, Change.CONTENT, 0)
         cycle.takeAction(input, 400)

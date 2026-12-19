@@ -1,0 +1,101 @@
+package com.ggumtak.focuskeeper
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ShortcutTest {
+    private val window = WindowKey("selected", 2)
+    private val tracker = ShortcutTracker()
+    private val actions = mutableListOf<Shortcut>()
+
+    private fun press(
+        key: ShortcutKey = ShortcutKey.DOWN, modifiers: Modifiers = Modifiers.ALT,
+        down: Boolean = true, repeat: Boolean = false, time: Long = 0,
+        device: Int = 1, front: WindowKey? = window, settings: ShortcutSettings = ShortcutSettings(),
+    ) = tracker.handle(device, key, modifiers, down, repeat, time, settings, { front }) { _, action ->
+        actions.add(action)
+    }
+
+    @Test fun requestsFilteringOnlyWhenNeeded() {
+        val settings = ShortcutSettings()
+        assertTrue(settings.shouldFilter(true, true, true))
+        assertTrue(settings.shouldFilter(true, false, false))
+        assertFalse(settings.shouldFilter(false, false, true))
+        assertFalse(settings.shouldFilter(true, true, false))
+        assertFalse(settings.copy(scroll = false, send = false).shouldFilter(true, false, true))
+    }
+
+    @Test fun onlyExactCombinationsMatch() {
+        for (ctrl in listOf(false, true)) {
+            val step = if (ctrl) Modifiers.CTRL else Modifiers.ALT
+            val full = if (ctrl) Modifiers.CTRL_SHIFT else Modifiers.ALT_SHIFT
+            val allowed = mapOf(
+                (ShortcutKey.UP to step) to Shortcut.STEP_UP,
+                (ShortcutKey.DOWN to step) to Shortcut.STEP_DOWN,
+                (ShortcutKey.UP to full) to Shortcut.PAGE_UP,
+                (ShortcutKey.DOWN to full) to Shortcut.PAGE_DOWN,
+                (ShortcutKey.PAGE_UP to Modifiers.NONE) to Shortcut.PAGE_UP,
+                (ShortcutKey.PAGE_DOWN to Modifiers.NONE) to Shortcut.PAGE_DOWN,
+                (ShortcutKey.ENTER to Modifiers.CTRL) to Shortcut.SEND,
+            )
+            for (key in ShortcutKey.entries) for (mod in Modifiers.entries) {
+                assertEquals(allowed[key to mod], ShortcutSettings(ctrl = ctrl).match(key, mod))
+            }
+        }
+    }
+
+    @Test fun consumesMatchingReleaseEvenWhenModifierReleasedFirst() {
+        assertFalse(press(down = false))
+        assertTrue(press())
+        assertFalse(press(down = false, device = 2))
+        assertFalse(press(ShortcutKey.UP, down = false))
+        assertTrue(press(modifiers = Modifiers.NONE, down = false, front = null))
+        assertFalse(press(down = false))
+        assertEquals(listOf(Shortcut.STEP_DOWN), actions)
+    }
+
+    @Test fun missedDownOrUnselectedWindowCannotStartOnRepeat() {
+        assertFalse(press(front = null))
+        assertFalse(press(repeat = true, time = 500))
+        assertFalse(press(down = false))
+        assertFalse(press(modifiers = Modifiers.NONE))
+        assertFalse(press(repeat = true, time = 900))
+        assertTrue(actions.isEmpty())
+    }
+
+    @Test fun heldScrollingIsThrottledAndStaysInOriginalWindow() {
+        assertTrue(press())
+        assertTrue(press(repeat = true, time = 100))
+        assertFalse(press(repeat = true, time = 150, front = null))
+        assertTrue(press(repeat = true, time = 350))
+        assertFalse(press(repeat = true, time = 700, front = window.copy(id = 5)))
+        assertTrue(press(down = false))
+        assertEquals(listOf(Shortcut.STEP_DOWN, Shortcut.STEP_DOWN), actions)
+    }
+
+    @Test fun sendNeverRepeatsAndSwitchesAreIndependent() {
+        val sendOnly = ShortcutSettings(scroll = false, ctrl = true)
+        assertFalse(press(ShortcutKey.PAGE_DOWN, Modifiers.NONE, settings = sendOnly))
+        assertFalse(press(ShortcutKey.ENTER, Modifiers.CTRL, settings = ShortcutSettings(send = false)))
+        assertTrue(press(ShortcutKey.ENTER, Modifiers.CTRL, settings = sendOnly))
+        assertTrue(press(ShortcutKey.ENTER, Modifiers.CTRL, repeat = true, time = 1500))
+        assertTrue(press(ShortcutKey.ENTER, Modifiers.NONE, down = false))
+        assertEquals(listOf(Shortcut.SEND), actions)
+    }
+
+    @Test fun disconnectAndServiceShutdownClearPairing() {
+        assertTrue(press())
+        tracker.releaseDevice(1)
+        assertFalse(press(down = false))
+        assertTrue(press())
+        tracker.clear()
+        assertFalse(press(repeat = true, time = 800))
+    }
+
+    @Test fun unrelatedKeysDoNotEvenInspectTheForeground() {
+        assertFalse(tracker.handle(1, ShortcutKey.OTHER, Modifiers.CTRL, true, false, 0,
+            ShortcutSettings(), { error("unexpected inspection") }, { _, _ -> error("unexpected action") }))
+    }
+}

@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -106,6 +107,54 @@ private fun ServiceStatus(enabled: Boolean) {
 }
 
 @Composable
+private fun ShortcutPanel() {
+    val prefs = LocalContext.current.settings
+    var scroll by remember { mutableStateOf(prefs.getBoolean(SCROLL, true)) }
+    var send by remember { mutableStateOf(prefs.getBoolean(SEND, true)) }
+    var ctrl by remember { mutableStateOf(prefs.getBoolean(USE_CTRL, false)) }
+    val modifier = if (ctrl) "Ctrl" else "Alt"
+    Surface(shape = RoundedCornerShape(20.dp)) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+            Heading("단축키", Modifier.padding(horizontal = 18.dp))
+            ToggleRow("키보드로 스크롤", scroll) {
+                scroll = it
+                prefs.edit { putBoolean(SCROLL, it) }
+            }
+            Row(
+                Modifier.padding(horizontal = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("스크롤 조합 키", Modifier.weight(1f))
+                listOf("Alt", "Ctrl").forEach { label ->
+                    FilterChip(
+                        selected = label == modifier,
+                        onClick = {
+                            ctrl = label == "Ctrl"
+                            prefs.edit { putBoolean(USE_CTRL, ctrl) }
+                        },
+                        label = { Text(label) },
+                    )
+                }
+            }
+            Text(
+                "$modifier + ↑ / ↓   화면의 약 1/3 이동\n" +
+                    "$modifier + Shift + ↑ / ↓   한 페이지 이동\n" +
+                    "Page Up / Page Down   한 페이지 이동",
+                Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            HorizontalDivider(Modifier.padding(horizontal = 18.dp))
+            ToggleRow("Ctrl + Enter로 메시지 전송", send) {
+                send = it
+                prefs.edit { putBoolean(SEND, it) }
+            }
+        }
+    }
+}
+
+@Composable
 internal fun SettingsScreen(
     enabled: Boolean,
     apps: List<InstalledApp>?,
@@ -131,7 +180,7 @@ internal fun SettingsScreen(
         item {
             Surface(shape = RoundedCornerShape(20.dp)) {
                 Column {
-                    ToggleRow("자동 포커스 사용", master) {
+                    ToggleRow("포커스 키퍼 사용", master) {
                         master = it
                         prefs.edit { putBoolean(MASTER, it) }
                     }
@@ -143,6 +192,7 @@ internal fun SettingsScreen(
                 }
             }
         }
+        item { ShortcutPanel() }
         item {
             Spacer(Modifier.height(10.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {

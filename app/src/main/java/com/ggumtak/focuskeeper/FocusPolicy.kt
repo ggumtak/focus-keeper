@@ -59,6 +59,7 @@ internal class FocusCycle {
     private var lastChange: Long? = null
     private var nextAllowed = 0L
     private var fallback: Field? = null
+    private var scrolling = false
     var due: Long? = null
         private set
 
@@ -66,6 +67,18 @@ internal class FocusCycle {
         // Echoes and continuous event streams must not start new retry batches.
         val quiet = lastAction?.let { now - it >= 2_000 } == true &&
             lastChange?.let { now - it >= 2_000 } != false
+        if (scrolling && key == window) {
+            // A stream of scroll/layout events may extend the no-click period.
+            val quietSince = lastChange ?: 0L
+            if (now - quietSince < 1_200) {
+                if (due != null) {
+                    lastChange = now
+                    due = maxOf(nextAllowed, now + 400)
+                }
+                return
+            }
+            reset(key)
+        }
         if (key != window || (attempts >= 3 && fallback == null && quiet && change != Change.FOCUS)) {
             reset(key)
         }
@@ -75,11 +88,24 @@ internal class FocusCycle {
         }
     }
 
+    fun afterScroll(key: WindowKey, now: Long) {
+        reset(key)
+        scrolling = true
+        lastChange = now
+        nextAllowed = now + 450
+        due = nextAllowed
+    }
+
     fun ready(now: Long): Boolean = due?.let { now >= it } == true
 
     // Called only after the current window and focus have been checked again.
     fun takeAction(field: Field, now: Long): Action? {
         if (!ready(now)) return null
+        if (scrolling) {
+            // One focus-only restoration. Never turn a swipe into an input click.
+            due = null
+            return Action.FOCUS
+        }
         val pending = fallback
         fallback = null
         lastAction = now
@@ -101,6 +127,7 @@ internal class FocusCycle {
 
     // Re-check a brief focus gain once before considering the loss resolved.
     fun focused(now: Long) {
+        if (scrolling) return pause()
         val last = lastAction
         fallback = null
         if (last != null && now - last < 1_500) {
@@ -119,6 +146,7 @@ internal class FocusCycle {
     fun reset(key: WindowKey? = null) {
         pause()
         window = key
+        scrolling = false
         attempts = 0
         lastAction = null
         lastChange = null
