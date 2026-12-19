@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  ANDROID_BUILD_TOOLS: '36.0.0' # AGP 9.1.1 default
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -22,8 +25,15 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v5
-      - name: Install Android SDK packages
-        run: sdkmanager 'platforms;android-37' 'build-tools;37.0.0'
+      - &install-android-sdk
+        name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          # Keep sdkmanager's exit code when yes stops on a closed pipe.
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" --licenses < <(yes)
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" 'platforms;android-37' "build-tools;$ANDROID_BUILD_TOOLS"
       - name: Test, lint and build
         run: bash ./gradlew --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
       - uses: actions/upload-artifact@v6
@@ -51,8 +61,15 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
         with:
           cache-read-only: true
-      - name: Install Android SDK packages
-        run: sdkmanager 'platforms;android-37' 'build-tools;37.0.0'
+      - *install-android-sdk
+      - name: Check release tools
+        shell: bash
+        run: |
+          command -v gh
+          command -v python3
+          test -x "$JAVA_HOME/bin/keytool"
+          test -x "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner"
+          test -x "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/aapt2"
       - name: Sign and verify release
         shell: bash
         env:
@@ -71,14 +88,14 @@ jobs:
           trap 'rm -f -- "$ANDROID_KEYSTORE_PATH"' EXIT
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
           unset ANDROID_KEYSTORE_BASE64
-          expected="$(keytool -exportcert -storetype PKCS12 -keystore "$ANDROID_KEYSTORE_PATH" \
+          expected="$("$JAVA_HOME/bin/keytool" -exportcert -storetype PKCS12 -keystore "$ANDROID_KEYSTORE_PATH" \
             -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" | sha256sum | cut -d' ' -f1)"
 
           bash ./gradlew --no-daemon :app:assembleRelease
           mkdir dist
           cp app/build/outputs/apk/release/app-release.apk dist/focus-keeper.apk
           cd dist
-          tools="$ANDROID_HOME/build-tools/37.0.0"
+          tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
           certs="$("$tools/apksigner" verify --verbose --print-certs focus-keeper.apk)"
           actual="$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ { print tolower($NF) }' <<< "$certs")"
           [[ "$actual" == "$expected" ]] || { echo 'Unexpected APK signer'; exit 1; }
