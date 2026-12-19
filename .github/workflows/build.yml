@@ -1,0 +1,110 @@
+name: Android
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Install Android SDK packages
+        run: sdkmanager 'platforms;android-37' 'build-tools;37.0.0'
+      - name: Test, lint and build
+        run: bash ./gradlew --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+      - uses: actions/upload-artifact@v6
+        with:
+          name: focus-keeper-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    concurrency: focus-keeper-release
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-read-only: true
+      - name: Install Android SDK packages
+        run: sdkmanager 'platforms;android-37' 'build-tools;37.0.0'
+      - name: Sign and verify release
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${ANDROID_KEYSTORE_BASE64:?Missing keystore}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?Missing store password}"
+          : "${ANDROID_KEY_ALIAS:?Missing alias}"
+          : "${ANDROID_KEY_PASSWORD:?Missing key password}"
+          umask 077
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/focus-keeper.p12"
+          trap 'rm -f -- "$ANDROID_KEYSTORE_PATH"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+          unset ANDROID_KEYSTORE_BASE64
+          expected="$(keytool -exportcert -storetype PKCS12 -keystore "$ANDROID_KEYSTORE_PATH" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" | sha256sum | cut -d' ' -f1)"
+
+          bash ./gradlew --no-daemon :app:assembleRelease
+          mkdir dist
+          cp app/build/outputs/apk/release/app-release.apk dist/focus-keeper.apk
+          cd dist
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          certs="$("$tools/apksigner" verify --verbose --print-certs focus-keeper.apk)"
+          actual="$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ { print tolower($NF) }' <<< "$certs")"
+          [[ "$actual" == "$expected" ]] || { echo 'Unexpected APK signer'; exit 1; }
+
+          name="${GITHUB_REF_NAME#v}"
+          IFS=. read -r major minor patch <<< "$name"
+          code=$((major * 10000 + minor * 100 + patch))
+          badging="$("$tools/aapt2" dump badging focus-keeper.apk)"
+          grep -Fq "package: name='com.ggumtak.focuskeeper' versionCode='$code' versionName='$name'" <<< "$badging"
+          sha256sum focus-keeper.apk > focus-keeper.apk.sha256
+      - name: Publish a new release only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' > "$RUNNER_TEMP/releases"
+          python3 - "$GITHUB_REF_NAME" "$RUNNER_TEMP/releases" <<'PY'
+          import re, sys
+          def version(tag):
+              return tuple(map(int, tag[1:].split(".")))
+          tag = sys.argv[1]
+          with open(sys.argv[2], encoding="utf-8") as releases:
+              for existing in releases.read().splitlines():
+                  if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", existing) and version(existing) >= version(tag):
+                      sys.exit("The release tag must be newer than all existing release versions.")
+          PY
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "포커스 키퍼 $GITHUB_REF_NAME" --notes "설치 파일은 focus-keeper.apk입니다." \
+            dist/focus-keeper.apk dist/focus-keeper.apk.sha256

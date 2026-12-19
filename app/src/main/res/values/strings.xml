@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">포커스 키퍼</string>
+    <string name="service_summary">선택한 앱에서 입력란의 포커스를 자동으로 복원합니다.</string>
+    <string name="service_description">외부 키보드로 대화를 이어갈 수 있도록 선택한 앱의 창과 입력란 상태를 확인합니다. 입력 포커스가 없으면 입력란에 포커스를 요청하고, 실패하면 해당 입력란을 클릭합니다. 화면의 글자나 입력 내용을 읽거나 저장하지 않습니다.</string>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/background</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+    <color name="background">#F6F8FC</color>
+</resources>
