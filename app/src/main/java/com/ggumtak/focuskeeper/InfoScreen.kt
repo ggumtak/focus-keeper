@@ -2,14 +2,11 @@ package com.ggumtak.focuskeeper
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Intent
-import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -31,11 +28,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun InfoScreen(lifecycle: Lifecycle, keyboard: KeyboardStatus, selected: Int) {
+internal fun InfoScreen(
+    lifecycle: Lifecycle, keyboard: KeyboardStatus, selected: Int,
+    updater: Updater, allowUpdates: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var checking by remember { mutableStateOf(false) }
-    var result by remember { mutableStateOf<UpdateResult?>(null) }
     var copied by remember { mutableStateOf("") }
     fun snapshot() = Diagnostics.report(context.settings.getBoolean(MASTER, true), keyboard, selected)
     var report by remember { mutableStateOf(snapshot()) }
@@ -57,31 +55,7 @@ internal fun InfoScreen(lifecycle: Lifecycle, keyboard: KeyboardStatus, selected
                 "버전 ${BuildConfig.VERSION_NAME}  ·  빌드 ${BuildConfig.VERSION_CODE}",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Button(
-                enabled = !checking,
-                onClick = {
-                    checking = true
-                    result = null
-                    scope.launch {
-                        try {
-                            result = withContext(Dispatchers.IO) { checkUpdate() }
-                        } finally {
-                            checking = false
-                        }
-                    }
-                },
-            ) { Text(if (checking) "확인 중…" else "업데이트 확인") }
-            result?.let { update ->
-                Text(update.message)
-                update.download?.let { url ->
-                    OutlinedButton(onClick = {
-                        context.open(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE),
-                            "다운로드 링크를 열 수 없어요.",
-                        )
-                    }) { Text("브라우저에서 APK 다운로드") }
-                }
-            }
+            UpdateControls(updater, allowUpdates)
         }
         Panel {
             Heading("진단")
@@ -108,7 +82,7 @@ internal fun InfoScreen(lifecycle: Lifecycle, keyboard: KeyboardStatus, selected
             Text("일부 기기에서는 Google 앱이 Gemini 화면을 열어요. Gemini와 Google은 스위치 하나로 함께 켜지며 Google 검색 화면에서도 동작해요.")
             Text("전송할 때만 입력란이 비었는지 확인하고, 전송 버튼을 찾기 위해 입력란 근처의 버튼 이름과 설명을 읽어요. 메시지나 버튼 문구는 저장하거나 로그에 남기지 않아요.")
             Text("진단에는 대상 앱, 시각, 키보드 상태, 동작 결과와 횟수, 입력란 후보 수와 선택한 입력란의 클래스·위치를 잠시 보관해요. 차단 시 다른 앱을 포함한 창의 패키지명, 종류, 포커스·활성 상태와 차단 창의 층도 표시해요. 창 제목과 화면 문구는 기록하지 않아요. 오류 기록은 시각, 오류 유형, 코드 위치, 전송을 건너뛴 이유만 기기에 저장해요.")
-            Text("사용 통계를 수집하지 않아요. 앱 선택과 설정은 기기에만 저장해요. 업데이트 확인을 누를 때만 GitHub에 접속하며, 설치 파일은 브라우저에서 받아요.")
+            Text("사용 통계를 수집하지 않아요. 앱 선택과 설정은 기기에만 저장해요. 업데이트 확인과 설치 파일·검증 파일 다운로드에만 GitHub에 접속해요. 앱을 열 때 자동 확인은 하루에 한 번까지만 하며, 직접 확인할 수도 있어요. 파일은 업데이트를 누르면 받아요.")
         }
     }
 }

@@ -224,6 +224,8 @@ internal fun SettingsScreen(
     apps: List<InstalledApp>?,
     listState: LazyListState,
     search: String,
+    updater: Updater,
+    allowUpdates: () -> Unit,
     onSearch: (String) -> Unit,
 ) {
     val prefs = LocalContext.current.settings
@@ -233,7 +235,10 @@ internal fun SettingsScreen(
         state = listState, contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item(key = ":status") { ServiceStatus(enabled, keyboard) }
+        item(key = ":status") {
+            UpdateBanner(updater, allowUpdates)
+            ServiceStatus(enabled, keyboard)
+        }
         item(key = ":controls") {
             Surface(shape = RoundedCornerShape(20.dp)) {
                 Column {

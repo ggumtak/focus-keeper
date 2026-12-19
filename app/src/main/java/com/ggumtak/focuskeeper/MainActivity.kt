@@ -9,8 +9,12 @@ import android.hardware.input.InputManager
 import android.os.Handler
 import android.os.Looper
 import android.os.Bundle
+import android.net.Uri
+import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -47,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -55,7 +60,13 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.sqrt
 
@@ -105,10 +116,53 @@ private fun Context.serviceEnabled(): Boolean {
 
 class MainActivity : ComponentActivity() {
     private var refresh by mutableIntStateOf(0)
+    private val updater by viewModels<Updater>()
+    private val sources = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        updater.settingsReturned()
+    }
+
+    private fun allowUpdates() {
+        if (updater.state.phase != Phase.PERMISSION) return
+        updater.openingSettings()
+        try {
+            sources.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+        } catch (_: RuntimeException) {
+            updater.settingsReturned()
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        updater.visible()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) updater.hidden()
+        super.onStop()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                combine(InstallReceiver.result, snapshotFlow { updater.state.session }) { result, session ->
+                    result?.takeIf { it.id == session }
+                }.collect { status ->
+                    if (status == null || !InstallReceiver.result.compareAndSet(status, null)) return@collect
+                    val intent = status.confirm
+                    if (intent == null) {
+                        updater.finish(status.id, status.error)
+                    } else {
+                        try {
+                            startActivity(intent)
+                        } catch (_: RuntimeException) {
+                            updater.finish(status.id, UpdateProblem.INSTALL)
+                        }
+                    }
+                }
+            }
+        }
         setContent {
             val colors = if (isSystemInDarkTheme()) {
                 darkColorScheme(
@@ -203,8 +257,8 @@ class MainActivity : ComponentActivity() {
                 Box(Modifier.widthIn(max = 680.dp).fillMaxWidth()) {
                     if (info) {
                         val selected = settings.selected(apps?.any { it.defaultSelected } == true)
-                        InfoScreen(lifecycle, keyboard, apps?.count { it.id in selected } ?: selected.size)
-                    } else SettingsScreen(enabled, keyboard, apps, listState, search) { search = it }
+                        InfoScreen(lifecycle, keyboard, apps?.count { it.id in selected } ?: selected.size, updater, ::allowUpdates)
+                    } else SettingsScreen(enabled, keyboard, apps, listState, search, updater, ::allowUpdates) { search = it }
                 }
             }
         }
