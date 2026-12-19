@@ -21,7 +21,10 @@ class WindowPolicyTest {
 
     @Test fun rejectsDialogsAndAmbiguousWindows() {
         val behind = app.copy(id = 2, layer = 1, active = false, focused = false)
-        assertNull(policy.foregroundWidth(7, listOf(behind, app)))
+        assertEquals(1000, policy.foregroundWidth(7, listOf(behind, app)))
+        assertNull(policy.foregroundWidth(7, listOf(behind, app.copy(top = 100))))
+        assertEquals(1000, policy.foregroundWidth(7, listOf(app, status.copy(left = 300, right = 700))))
+        assertEquals(1000, policy.foregroundWidth(7, listOf(app, nav.copy(type = SurfaceType.OTHER, top = 1800))))
         assertNull(policy.foregroundWidth(7, listOf(app.copy(left = 200, right = 800))))
         assertNull(policy.foregroundWidth(7, listOf(app.copy(active = false))))
         assertNull(policy.foregroundWidth(7, listOf(app.copy(focused = false))))

@@ -2,9 +2,11 @@ package com.ggumtak.focuskeeper
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -31,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -40,6 +43,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 
@@ -67,20 +71,35 @@ internal fun Heading(title: String, modifier: Modifier = Modifier) {
 private fun ToggleRow(
     label: String, checked: Boolean, icon: ImageBitmap? = null, onChange: (Boolean) -> Unit,
 ) {
+    // Keep one accessible toggle and deliver its press/release interactions to the thumb.
+    val interactions = remember { MutableInteractionSource() }
     Row(
-        Modifier.fillMaxWidth().toggleable(checked, role = Role.Switch, onValueChange = onChange)
+        Modifier.fillMaxWidth().toggleable(
+            value = checked, interactionSource = interactions, indication = null,
+            role = Role.Switch, onValueChange = onChange,
+        )
             .padding(horizontal = 18.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (icon != null) Image(icon, null, Modifier.size(38.dp))
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-        Switch(checked, onCheckedChange = null)
+        Switch(checked, onCheckedChange = null, interactionSource = interactions)
     }
 }
 
 @Composable
-private fun ServiceStatus(enabled: Boolean) {
+private fun PreferenceToggle(label: String, setting: String) {
+    val prefs = LocalContext.current.settings
+    var checked by remember(setting) { mutableStateOf(prefs.getBoolean(setting, true)) }
+    ToggleRow(label, checked) { value ->
+        checked = value
+        prefs.edit { putBoolean(setting, value) }
+    }
+}
+
+@Composable
+private fun ServiceStatus(enabled: Boolean, keyboard: KeyboardStatus) {
     val context = LocalContext.current
     Surface(
         color = MaterialTheme.colorScheme.primaryContainer,
@@ -90,6 +109,10 @@ private fun ServiceStatus(enabled: Boolean) {
     ) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Heading(if (enabled) "접근성 서비스 켜짐" else "접근성 서비스 꺼짐")
+            Text(
+                "키보드 " + (if (keyboard.detected) "감지됨" else "미감지") + " · " + keyboard.reason,
+                style = MaterialTheme.typography.bodyMedium,
+            )
             if (enabled) {
                 Text("선택한 앱에서 입력란의 포커스를 복원할 수 있어요.")
             } else {
@@ -109,17 +132,12 @@ private fun ServiceStatus(enabled: Boolean) {
 @Composable
 private fun ShortcutPanel() {
     val prefs = LocalContext.current.settings
-    var scroll by remember { mutableStateOf(prefs.getBoolean(SCROLL, true)) }
-    var send by remember { mutableStateOf(prefs.getBoolean(SEND, true)) }
     var ctrl by remember { mutableStateOf(prefs.getBoolean(USE_CTRL, false)) }
     val modifier = if (ctrl) "Ctrl" else "Alt"
     Surface(shape = RoundedCornerShape(20.dp)) {
         Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
             Heading("단축키", Modifier.padding(horizontal = 18.dp))
-            ToggleRow("키보드로 스크롤", scroll) {
-                scroll = it
-                prefs.edit { putBoolean(SCROLL, it) }
-            }
+            PreferenceToggle("키보드로 스크롤", SCROLL)
             Row(
                 Modifier.padding(horizontal = 18.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -138,70 +156,98 @@ private fun ShortcutPanel() {
                 }
             }
             Text(
-                "$modifier + ↑ / ↓   화면의 약 1/3 이동\n" +
-                    "$modifier + Shift + ↑ / ↓   한 페이지 이동\n" +
+                "조합 키 + ↑ / ↓   화면의 약 1/3 이동\n" +
+                    "조합 키 + Shift + ↑ / ↓   한 페이지 이동\n" +
                     "Page Up / Page Down   한 페이지 이동",
                 Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             HorizontalDivider(Modifier.padding(horizontal = 18.dp))
-            ToggleRow("Ctrl + Enter로 메시지 전송", send) {
-                send = it
-                prefs.edit { putBoolean(SEND, it) }
-            }
+            PreferenceToggle("Ctrl + Enter로 메시지 전송", SEND)
         }
     }
+}
+
+private class AppChoice(val app: InstalledApp, initial: Boolean) {
+    var checked by mutableStateOf(initial)
+}
+
+// The set is a snapshot for the next search, not observable state for the list.
+private class AppChoices(apps: List<InstalledApp>, private val prefs: SharedPreferences) {
+    private var selected = prefs.selected
+    private val rows = apps.map { AppChoice(it, it.id in selected) }
+    var count by mutableIntStateOf(rows.count { it.app.id in selected })
+        private set
+
+    fun visible(search: String): List<AppChoice> {
+        val query = search.trim()
+        val (enabled, others) = rows.filter {
+            it.app.label.contains(query, ignoreCase = true) || it.app.id.contains(query, ignoreCase = true)
+        }.partition { it.app.id in selected }
+        return enabled + others
+    }
+
+    fun set(row: AppChoice, value: Boolean) {
+        if (row.checked == value) return
+        row.checked = value
+        count += if (value) 1 else -1
+        selected = if (value) selected + row.app.id else selected - row.app.id
+        prefs.edit { putStringSet(APPS, selected) }
+    }
+}
+
+private val AppRowShape = RoundedCornerShape(16.dp)
+
+@Composable
+private fun AppRow(row: AppChoice, choices: AppChoices) {
+    val change: (Boolean) -> Unit = remember(row, choices) { { value -> choices.set(row, value) } }
+    Surface(shape = AppRowShape) {
+        ToggleRow(row.app.label, row.checked, row.app.icon, change)
+    }
+}
+
+@Composable
+private fun SelectionCount(choices: AppChoices, modifier: Modifier) {
+    Text(
+        "${choices.count}개 선택", modifier, maxLines = 1, textAlign = TextAlign.End,
+        color = MaterialTheme.colorScheme.primary,
+        style = MaterialTheme.typography.labelLarge,
+    )
 }
 
 @Composable
 internal fun SettingsScreen(
     enabled: Boolean,
+    keyboard: KeyboardStatus,
     apps: List<InstalledApp>?,
     listState: LazyListState,
     search: String,
     onSearch: (String) -> Unit,
 ) {
     val prefs = LocalContext.current.settings
-    var master by remember { mutableStateOf(prefs.getBoolean(MASTER, true)) }
-    var keyboard by remember { mutableStateOf(prefs.getBoolean(KEYBOARD, true)) }
-    var chosen by remember { mutableStateOf(prefs.selected) }
-    val filtered = remember(apps, chosen, search) {
-        val query = search.trim()
-        apps.orEmpty().filter {
-            it.label.contains(query, ignoreCase = true) || it.id.contains(query, ignoreCase = true)
-        }.sortedByDescending { it.id in chosen }
-    }
+    val choices = remember(apps, prefs) { AppChoices(apps.orEmpty(), prefs) }
+    val filtered = remember(choices, search) { choices.visible(search) }
     LazyColumn(
         state = listState, contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item { ServiceStatus(enabled) }
-        item {
+        item(key = ":status") { ServiceStatus(enabled, keyboard) }
+        item(key = ":controls") {
             Surface(shape = RoundedCornerShape(20.dp)) {
                 Column {
-                    ToggleRow("포커스 키퍼 사용", master) {
-                        master = it
-                        prefs.edit { putBoolean(MASTER, it) }
-                    }
+                    PreferenceToggle("포커스 키퍼 사용", MASTER)
                     HorizontalDivider(Modifier.padding(horizontal = 18.dp))
-                    ToggleRow("블루투스/외부 키보드가 연결돼 있을 때만", keyboard) {
-                        keyboard = it
-                        prefs.edit { putBoolean(KEYBOARD, it) }
-                    }
+                    PreferenceToggle("블루투스/외부 키보드가 연결돼 있을 때만", KEYBOARD)
                 }
             }
         }
-        item { ShortcutPanel() }
-        item {
+        item(key = ":shortcuts") { ShortcutPanel() }
+        item(key = ":search") {
             Spacer(Modifier.height(10.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Heading("사용할 앱", Modifier.weight(1f))
-                Text(
-                    "${apps.orEmpty().count { it.id in chosen }}개 선택",
-                    color = MaterialTheme.colorScheme.primary,
-                    style = MaterialTheme.typography.labelLarge,
-                )
+                SelectionCount(choices, Modifier.weight(1f))
             }
             OutlinedTextField(
                 value = search, onValueChange = onSearch, singleLine = true,
@@ -214,15 +260,10 @@ internal fun SettingsScreen(
             )
         }
         if (filtered.isEmpty()) {
-            item { Text(if (apps == null) "앱을 불러오는 중…" else "일치하는 앱이 없어요.") }
+            item(key = ":empty") { Text(if (apps == null) "앱을 불러오는 중…" else "일치하는 앱이 없어요.") }
         }
-        items(filtered, key = { it.id }) { app ->
-            Surface(shape = RoundedCornerShape(16.dp)) {
-                ToggleRow(app.label, app.id in chosen, app.icon) { checked ->
-                    chosen = if (checked) chosen + app.id else chosen - app.id
-                    prefs.edit { putStringSet(APPS, chosen) }
-                }
-            }
+        items(filtered, key = { it.app.id }, contentType = { "app" }) { row ->
+            AppRow(row, choices)
         }
     }
 }

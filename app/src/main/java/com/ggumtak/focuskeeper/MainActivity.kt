@@ -4,6 +4,10 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.hardware.input.InputManager
+import android.os.Handler
+import android.os.Looper
 import android.os.Bundle
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
@@ -35,6 +39,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -52,23 +57,41 @@ import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.sqrt
 
-internal data class InstalledApp(val id: String, val label: String, val icon: ImageBitmap?)
+internal data class InstalledApp(
+    val id: String, val label: String, val icon: ImageBitmap?, val source: String,
+)
+
+// Retain only the current launcher snapshot. Limit the whole set of ARGB thumbnails
+// to 16 MiB, even on high-density devices with hundreds of packages.
+private const val ICON_BYTES = 16 * 1024 * 1024
 
 @Suppress("DEPRECATION")
-private fun Context.launchers(): List<InstalledApp> {
+private fun Context.launchers(previous: List<InstalledApp>?): List<InstalledApp> {
     val pm = packageManager
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-    val size = (40 * resources.displayMetrics.density).toInt()
-    return pm.queryIntentActivities(intent, 0)
+    val entries = pm.queryIntentActivities(intent, 0)
         .distinctBy { it.activityInfo.packageName }
         .filter { it.activityInfo.packageName != packageName }
-        .map { entry ->
-            val id = entry.activityInfo.packageName
-            val label = runCatching { entry.loadLabel(pm).toString() }.getOrDefault(id)
-            val icon = runCatching { entry.loadIcon(pm).toBitmap(size, size).asImageBitmap() }.getOrNull()
-            InstalledApp(id, label, icon)
-        }.sortedBy { it.label.lowercase() }
+    val cached = previous.orEmpty().associateBy { it.id }
+    val maxPixels = ICON_BYTES / 4 / entries.size.coerceAtLeast(1)
+    val size = minOf((38 * resources.displayMetrics.density).toInt(), sqrt(maxPixels.toDouble()).toInt())
+        .coerceAtLeast(1)
+    return entries.map { entry ->
+        val activity = entry.activityInfo
+        val id = activity.packageName
+        val source = "${activity.applicationInfo.sourceDir}/${activity.name}"
+        val old = cached[id]
+        if (old != null && old.source == source && (old.icon?.width ?: 0) <= size) {
+            return@map old
+        }
+        val label = runCatching { entry.loadLabel(pm).toString() }.getOrDefault(id)
+        val icon = runCatching {
+            entry.loadIcon(pm).toBitmap(size, size, Bitmap.Config.ARGB_8888).asImageBitmap()
+        }.getOrNull()
+        InstalledApp(id, label, icon, source)
+    }.sortedBy { it.label.lowercase() }
 }
 
 private fun Context.serviceEnabled(): Boolean {
@@ -110,14 +133,38 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun keyboardStatus(refreshId: Int): KeyboardStatus {
+        var generation by remember { mutableIntStateOf(0) }
+        var status by remember { mutableStateOf(KeyboardStatus(false, "확인 중")) }
+        DisposableEffect(Unit) {
+            val manager = requireNotNull(getSystemService(InputManager::class.java))
+            val listener = object : InputManager.InputDeviceListener {
+                override fun onInputDeviceAdded(deviceId: Int) { generation++ }
+                override fun onInputDeviceChanged(deviceId: Int) { generation++ }
+                override fun onInputDeviceRemoved(deviceId: Int) { generation++ }
+            }
+            manager.registerInputDeviceListener(listener, Handler(Looper.getMainLooper()))
+            onDispose { manager.unregisterInputDeviceListener(listener) }
+        }
+        LaunchedEffect(refreshId, generation) {
+            status = withContext(Dispatchers.IO) {
+                runCatching { detectKeyboard() }.getOrDefault(KeyboardStatus(false, "확인 실패"))
+            }
+        }
+        return status
+    }
+
+    @Composable
     private fun KeeperScreen(refreshId: Int) {
         var info by rememberSaveable { mutableStateOf(false) }
         var search by rememberSaveable { mutableStateOf("") }
         var apps by remember { mutableStateOf<List<InstalledApp>?>(null) }
         val listState = rememberLazyListState()
+        val keyboard = keyboardStatus(refreshId)
         val enabled = remember(refreshId) { serviceEnabled() }
         LaunchedEffect(refreshId) {
-            apps = withContext(Dispatchers.IO) { launchers() }
+            val previous = apps
+            apps = withContext(Dispatchers.IO) { launchers(previous) }
         }
         BackHandler(enabled = info) { info = false }
 
@@ -152,8 +199,10 @@ class MainActivity : ComponentActivity() {
                 contentAlignment = Alignment.TopCenter,
             ) {
                 Box(Modifier.widthIn(max = 680.dp).fillMaxWidth()) {
-                    if (info) InfoScreen()
-                    else SettingsScreen(enabled, apps, listState, search) { search = it }
+                    if (info) {
+                        val selected = settings.selected
+                        InfoScreen(lifecycle, keyboard, apps?.count { it.id in selected } ?: selected.size)
+                    } else SettingsScreen(enabled, keyboard, apps, listState, search) { search = it }
                 }
             }
         }

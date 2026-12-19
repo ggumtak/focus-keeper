@@ -12,10 +12,15 @@ internal fun AccessibilityNodeInfo.release() {
     if (Build.VERSION.SDK_INT < 33) recycle()
 }
 
-internal fun AccessibilityNodeInfo.acceptsText(): Boolean =
-    isEditable || isPassword || inputType != InputType.TYPE_NULL ||
-        className?.toString() in textClasses ||
+internal fun AccessibilityNodeInfo.strongInput(): Boolean =
+    isEditable || className?.toString() in textClasses ||
         actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
+
+internal fun AccessibilityNodeInfo.inputCandidate(): Boolean =
+    strongInput() || actionList.any { it.id == AccessibilityNodeInfo.ACTION_PASTE }
+
+internal fun AccessibilityNodeInfo.acceptsText(): Boolean =
+    inputCandidate() || isPassword || inputType != InputType.TYPE_NULL
 
 private val textClasses = setOf(
     "android.widget.EditText", "android.widget.AutoCompleteTextView",
@@ -27,7 +32,7 @@ internal fun AccessibilityNodeInfo.field(): Field {
     getBoundsInScreen(rect)
     return Field(
         viewIdResourceName, rect.left, rect.top, rect.right, rect.bottom,
-        isEditable, isVisibleToUser, isEnabled,
+        inputCandidate(), isVisibleToUser, isEnabled, isFocusable,
     )
 }
 
@@ -64,11 +69,39 @@ private fun AccessibilityWindowInfo.hasParentWindow(): Boolean {
     return true
 }
 
-/** The root is owned by the caller. Keep candidate nodes only until this pass ends. */
+internal fun AccessibilityNodeInfo.stillInput(key: WindowKey, expected: Field): Boolean =
+    refresh() && inputCandidate() && isEnabled && isVisibleToUser && windowId == key.id &&
+        packageName?.toString() == key.app && expected.matches(field())
+
+/** Returned parent belongs to the caller. Never climb past a different clickable control. */
+internal fun AccessibilityNodeInfo.inputParent(key: WindowKey, field: Field): AccessibilityNodeInfo? {
+    var ancestor = parent
+    repeat(6) {
+        val node = ancestor ?: return null
+        var keep = false
+        try {
+            if (node.windowId != key.id || node.packageName?.toString() != key.app) return null
+            if (node.isClickable) {
+                keep = node.isEnabled && node.isVisibleToUser &&
+                    InputSafety.sameArea(field.bounds, node.field().bounds)
+                return if (keep) node else null
+            }
+            ancestor = node.parent
+        } finally {
+            if (!keep) node.release()
+        }
+    }
+    ancestor?.release()
+    return null
+}
+
+/** The caller owns the root. Keep candidates only until this pass ends. */
 internal class InputScan(private val key: WindowKey, private val current: () -> Boolean) {
     private val candidates = mutableListOf<Pair<Field, AccessibilityNodeInfo>>()
-    private var remaining = 400
-    private var complete = true
+    private val controls = mutableListOf<BoxBounds>()
+    private var remaining = 600
+    var complete = true
+        private set
     var textFocused = false
         private set
     var remembered: Field? = null
@@ -77,7 +110,7 @@ internal class InputScan(private val key: WindowKey, private val current: () -> 
     fun checkFocus(root: AccessibilityNodeInfo): Boolean {
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
         try {
-            observe(focused)
+            if (focused.refresh() && focused.isFocused) observe(focused)
             return textFocused
         } finally {
             if (focused !== root) focused.release()
@@ -87,33 +120,37 @@ internal class InputScan(private val key: WindowKey, private val current: () -> 
     private fun observe(node: AccessibilityNodeInfo) {
         if (node.acceptsText()) {
             textFocused = true
-            if (node.isEditable && node.packageName?.toString() == key.app) remembered = node.field()
+            if (node.inputCandidate() && node.packageName?.toString() == key.app) remembered = node.field()
         }
     }
 
     fun visit(node: AccessibilityNodeInfo, depth: Int = 0) {
-        if (node.isFocused) observe(node)
+        if (node.isFocused && node.refresh() && node.isFocused) observe(node)
         if (textFocused) return
-        if (depth > 48 || !current()) {
+        if (depth > 60 || !current()) {
             complete = false
             return
         }
-        if (node.isEditable && node.packageName?.toString() == key.app) {
-            candidates.add(node.field() to node)
+        if (node.inputCandidate() && node.packageName?.toString() == key.app && node.windowId == key.id) {
+            if (node.isEnabled && node.isVisibleToUser || node.refresh()) {
+                candidates.add(node.field() to node)
+            }
+        } else if (node.isClickable && node.isVisibleToUser) {
+            controls.add(node.field().bounds)
         }
-        for (i in 0 until node.childCount) {
-            if (!complete || textFocused) return
+        // Bottom composers are usually late siblings. A disappearing streaming child
+        // must not discard a valid input in a different subtree.
+        for (i in node.childCount - 1 downTo 0) {
+            if (textFocused) return
             if (--remaining < 0 || !current()) {
                 complete = false
                 return
             }
             val child = node.getChild(i)
             if (child == null) {
-                // Inconsistent tree during a transition. Wait for the next event.
                 complete = false
-                return
+                continue
             }
-            // An editable child becomes the first candidate added by its subtree.
             val firstNew = candidates.size
             try {
                 visit(child, depth + 1)
@@ -124,9 +161,24 @@ internal class InputScan(private val key: WindowKey, private val current: () -> 
     }
 
     fun best(previous: Field?, width: Int): AccessibilityNodeInfo? {
-        if (!complete || textFocused) return null
+        if (textFocused) return null
         val field = FocusPolicy.pick(candidates.map { it.first }, previous, width) ?: return null
         return candidates.first { it.first === field }.second
+    }
+
+    fun missingReason(): String = when {
+        candidates.any { it.first.visible && !it.first.enabled } -> "입력칸 비활성"
+        !complete -> "화면 탐색 미완료"
+        else -> "입력칸 없음"
+    }
+
+    fun clearCenter(field: Field): Boolean {
+        val x = field.left + field.width / 2
+        val y = field.bounds.centerY
+        return complete && controls.none {
+            x in it.left..it.right && y in it.top..it.bottom &&
+                (it.left > field.left || it.top > field.top || it.right < field.right || it.bottom < field.bottom)
+        }
     }
 
     fun release(root: AccessibilityNodeInfo) {

@@ -29,19 +29,24 @@ internal class WindowPolicy(private val width: Int, private val height: Int, pri
         ) return null
         for (other in windows) {
             if (other.id == targetId) continue
+            if (other.active || other.focused) return null
+            if (other.width <= 0 || other.height <= 0 || !front.overlaps(other)) continue
             if (other.layer >= front.layer && !isBar(other)) return null
-            // A full-screen dialog can have the same package and size as its host.
-            if (other.type == SurfaceType.APP && front.overlaps(other)) return null
+            // A covered activity behind an edge-to-edge host is not an overlay.
+            if (other.type == SurfaceType.APP && !coversScreen(front)) return null
         }
         return front.width
     }
 
+    private fun coversScreen(front: WindowSurface) =
+        front.left <= 0 && front.top <= 0 && front.right >= width && front.bottom >= height
+
     // Passive status/navigation bars are normally above every app.
     private fun isBar(window: WindowSurface): Boolean = with(window) {
         type == SurfaceType.SYSTEM && !active && !focused && (
-            (width >= this@WindowPolicy.width * 0.9 && height <= edge &&
+            (height <= edge &&
                 (top <= 0 || bottom >= this@WindowPolicy.height)) ||
-                (height >= this@WindowPolicy.height * 0.9 && width <= edge &&
+                (width <= edge &&
                     (left <= 0 || right >= this@WindowPolicy.width))
             )
     }

@@ -11,98 +11,143 @@ class FocusCycleTest {
     private val input = Field(null, 0, 300, 400, 350)
     private val cycle = FocusCycle()
 
-    @Test fun waitsAfterLastEventAndDebouncesFallback() {
+    private fun act(time: Long, field: Field = input, parent: Boolean = true, tap: Boolean = true) =
+        cycle.nextAction(field, time, parent, tap)
+
+    @Test fun settlesBurstsButContinuousStreamingCannotStarveChecks() {
         cycle.event(window, Change.WINDOW, 0)
         cycle.event(window, Change.CONTENT, 320)
         assertFalse(cycle.ready(719))
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 720))
-        cycle.event(window, Change.FOCUS, 980)
-        assertNull(cycle.takeAction(input, 1379))
-        assertEquals(Action.CLICK, cycle.takeAction(input, 1380))
+        assertTrue(cycle.ready(720))
+        cycle.reset()
+        for (time in 0L..1500L step 50) cycle.event(window, Change.CONTENT, time)
+        assertTrue(cycle.ready(1500))
+        assertEquals(Action.FOCUS, act(1500))
+        for (time in 1550L..3000L step 50) cycle.event(window, Change.CONTENT, time)
+        assertEquals(Action.CLICK, act(3000))
     }
 
-    @Test fun retriesHaveBackoffAndStopEvenWithFeedback() {
+    @Test fun disabledOrMissingComposerNeedsNoNewEventToRecover() {
         cycle.event(window, Change.CONTENT, 0)
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 400))
-        assertEquals(Action.CLICK, cycle.takeAction(input, 800))
-        cycle.event(window, Change.CONTENT, 810)
-        assertFalse(cycle.ready(1399))
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 1400))
-        assertEquals(Action.CLICK, cycle.takeAction(input, 1800))
-        assertFalse(cycle.ready(2999))
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 3000))
-        assertEquals(Action.CLICK, cycle.takeAction(input, 3400))
-        assertNull(cycle.due)
-        for (time in 3500L..12000L step 500) {
-            cycle.event(window, Change.CONTENT, time)
-            assertNull(cycle.due)
+        for (time in 400L..30_400L step 1500) {
+            assertTrue(cycle.ready(time))
+            cycle.recheck(time, missing = true)
+            assertFalse(cycle.ready(time + 1499))
         }
-        cycle.event(window, Change.FOCUS, 15000)
+        assertEquals(Action.FOCUS, act(31_900))
+        cycle.focused()
         assertNull(cycle.due)
-        cycle.event(window, Change.CONTENT, 15010)
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 15410))
     }
 
-    @Test fun freshWindowNeverInheritsPendingClick() {
+    @Test fun completeLadderBacksOffThenTriesAgainWithoutEvents() {
         cycle.event(window, Change.WINDOW, 0)
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 400))
-        cycle.event(window.copy(id = 11), Change.WINDOW, 450)
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 850))
-        cycle.event(window.copy(app = "other", id = 11), Change.WINDOW, 900)
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 1300))
-    }
-
-    @Test fun differentNodeNeedsItsOwnFocusAttempt() {
-        cycle.event(window, Change.WINDOW, 0)
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 400))
-        assertEquals(Action.FOCUS, cycle.takeAction(input.copy(left = 100), 800))
-    }
-
-    @Test fun stableFocusClearsFallbackAndBudget() {
-        cycle.event(window, Change.CONTENT, 0)
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 400))
-        cycle.focused(405)
-        assertFalse(cycle.ready(800))
-        assertTrue(cycle.ready(1900))
-        cycle.focused(1900)
-        assertNull(cycle.due)
-        cycle.event(window, Change.CONTENT, 2000)
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 2400))
-    }
-
-    @Test fun transientGainsCannotCreateAnUnboundedLoop() {
-        cycle.event(window, Change.CONTENT, 0)
-        for (time in listOf(400L, 1900L, 3400L)) {
-            assertEquals(Action.FOCUS, cycle.takeAction(input, time))
-            cycle.focused(time + 1)
-            cycle.event(window, Change.CONTENT, time + 100)
+        assertEquals(Action.FOCUS, act(400))
+        assertNull(act(799))
+        assertEquals(Action.CLICK, act(800))
+        assertEquals(Action.PARENT, act(1200))
+        assertEquals(Action.TAP, act(1600))
+        for (time in 3100L..15100L step 1500) {
+            assertTrue(cycle.ready(time))
+            assertNull(act(time))
         }
-        assertNull(cycle.takeAction(input, 4900))
+        assertEquals(Action.FOCUS, act(16600))
+    }
+
+    @Test fun unsafeFallbacksAreSkipped() {
+        cycle.event(window, Change.WINDOW, 0)
+        assertEquals(Action.FOCUS, act(400))
+        assertEquals(Action.CLICK, act(800))
+        assertNull(act(1200, parent = false, tap = false))
+        assertTrue(cycle.ready(2700))
+        cycle.reset()
+        cycle.event(window, Change.WINDOW, 3000)
+        assertEquals(Action.FOCUS, act(3400))
+        assertEquals(Action.CLICK, act(3800))
+        assertEquals(Action.TAP, act(4200, parent = false))
+    }
+
+    @Test fun replacingInputOrWindowNeverInheritsClickOrTap() {
+        cycle.event(window, Change.WINDOW, 0)
+        assertEquals(Action.FOCUS, act(400))
+        assertEquals(Action.CLICK, act(800))
+        assertEquals(Action.FOCUS, act(1200, input.copy(left = 100)))
+        cycle.event(window.copy(id = 11), Change.WINDOW, 1250)
+        assertEquals(Action.FOCUS, act(1650))
+        cycle.event(window.copy(app = "other"), Change.WINDOW, 1700)
+        assertEquals(Action.FOCUS, act(2100))
+    }
+
+    @Test fun missingThenReenabledFieldEndsBackoff() {
+        cycle.event(window, Change.CONTENT, 0)
+        act(400)
+        act(800)
+        act(1200, parent = false)
+        cycle.recheck(2700, missing = true)
+        cycle.event(window, Change.CONTENT, 2750)
+        assertEquals(Action.FOCUS, act(3150))
+    }
+
+    @Test fun becomingFocusableRestartsAtFocusInsteadOfClicking() {
+        cycle.event(window, Change.CONTENT, 0)
+        assertEquals(Action.FOCUS, act(400, input.copy(focusable = false)))
+        assertEquals(Action.FOCUS, act(800, input))
+    }
+
+    @Test fun focusOrLossOfForegroundStopsAllScheduledWork() {
+        cycle.event(window, Change.CONTENT, 0)
+        act(400)
+        cycle.focused()
+        assertNull(cycle.due)
+        cycle.event(window, Change.CONTENT, 900)
+        assertEquals(Action.FOCUS, act(1300))
+        cycle.pause()
+        assertNull(act(3000))
         assertNull(cycle.due)
     }
 
     @Test fun scrollCancelsPendingClickAndRestoresWithFocusOnly() {
         cycle.event(window, Change.WINDOW, 0)
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 400))
+        act(400)
         cycle.afterScroll(window, 500)
         cycle.event(window, Change.CONTENT, 750)
-        assertNull(cycle.takeAction(input, 950))
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 1150))
+        assertEquals(Action.FOCUS, act(950))
         cycle.event(window, Change.CONTENT, 1200)
-        assertNull(cycle.takeAction(input, 1700))
+        assertNull(act(1700))
         cycle.event(window, Change.CONTENT, 3000)
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 3400))
-        assertEquals(Action.CLICK, cycle.takeAction(input, 3800))
+        assertEquals(Action.FOCUS, act(3400))
     }
 
-    @Test fun pauseAndResetCancelWork() {
-        cycle.event(window, Change.CONTENT, 0)
-        cycle.takeAction(input, 400)
-        cycle.pause()
-        assertNull(cycle.takeAction(input, 800))
-        cycle.event(window, Change.WINDOW, 1000)
-        assertEquals(Action.FOCUS, cycle.takeAction(input, 1400))
-        cycle.reset()
-        assertNull(cycle.due)
+    @Test fun rollingLimitSurvivesWindowAndFocusResetsAndExpires() {
+        val budget = AttemptBudget(3)
+        for (time in listOf(0L, 1000L, 2000L)) {
+            cycle.reset(window)
+            assertTrue(budget.reserve(time))
+        }
+        assertFalse(budget.reserve(59_999))
+        assertEquals(3, budget.count(59_999))
+        assertTrue(budget.reserve(60_000))
+        assertFalse(budget.reserve(60_001))
+        assertEquals(1, budget.count(62_000))
+        assertEquals(0, budget.count(120_000))
+    }
+
+    @Test fun onlyNearIdenticalParentsAndSafeTapAreasQualify() {
+        val screen = BoxBounds(0, 0, 1000, 1800)
+        val composer = BoxBounds(100, 1520, 900, 1640)
+        assertTrue(InputSafety.sameArea(composer, composer.copy(left = 99, top = 1516)))
+        assertFalse(InputSafety.sameArea(composer, screen))
+        assertFalse(InputSafety.sameArea(composer, composer.copy(right = 1000)))
+        assertTrue(InputSafety.safeTap(composer, screen, 60))
+        assertFalse(InputSafety.safeTap(composer.copy(right = 180), screen, 60))
+        assertFalse(InputSafety.safeTap(composer.copy(top = 1770, bottom = 1820), screen, 60))
+        assertFalse(InputSafety.safeTap(screen, screen, 60))
+    }
+
+    @Test fun googleHostRequiresGeminiSpecificActivity() {
+        assertTrue(isGeminiActivity("com.google.android.apps.bard.MainActivity"))
+        assertTrue(isGeminiActivity("com.google.example.GeminiActivity"))
+        assertFalse(isGeminiActivity("com.google.search.SearchActivity"))
+        assertFalse(isGeminiActivity("android.widget.EditText"))
+        assertFalse(isGeminiActivity("com.google.example.BardView"))
     }
 }

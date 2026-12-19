@@ -1,5 +1,11 @@
 package com.ggumtak.focuskeeper
 
+internal const val GOOGLE_HOST = "com.google.android.googlequicksearchbox"
+
+private val geminiClass = Regex("""(?:^|[.$])(?:bard|gemini)(?:[.$]|[A-Z]|$)""")
+internal fun isGeminiActivity(name: String): Boolean = name.endsWith("Activity") &&
+    geminiClass.containsMatchIn(name.replace("Gemini", "gemini").replace("Bard", "bard"))
+
 internal data class WindowKey(val app: String, val id: Int)
 
 internal data class Field(
@@ -11,6 +17,7 @@ internal data class Field(
     val editable: Boolean = true,
     val visible: Boolean = true,
     val enabled: Boolean = true,
+    val focusable: Boolean = true,
 ) {
     val width get() = right - left
 
@@ -49,107 +56,149 @@ internal object FocusPolicy {
 }
 
 internal enum class Change { WINDOW, CONTENT, FOCUS }
-internal enum class Action { FOCUS, CLICK }
+internal enum class Action(val label: String) {
+    FOCUS("포커스 요청"), CLICK("입력칸 클릭"), PARENT("상위 입력칸 클릭"), TAP("탭"),
+}
 
-/** One serial event stream, with times from a monotonic clock. */
+/** Shared across windows and configuration changes, using elapsed realtime. */
+internal class AttemptBudget(private val limit: Int = 16) {
+    private val times = ArrayDeque<Long>()
+
+    @Synchronized
+    fun count(now: Long): Int {
+        while (times.isNotEmpty() && now - times.first() >= 60_000L) times.removeFirst()
+        return times.size
+    }
+
+    fun available(now: Long): Boolean = count(now) < limit
+
+    @Synchronized
+    fun reserve(now: Long): Boolean {
+        if (count(now) >= limit) return false
+        times.addLast(now)
+        return true
+    }
+}
+
 internal class FocusCycle {
     private var window: WindowKey? = null
-    private var attempts = 0
-    private var lastAction: Long? = null
-    private var lastChange: Long? = null
+    private var deadline: Long? = null
     private var nextAllowed = 0L
-    private var fallback: Field? = null
+    private var target: Field? = null
+    private var stage = Action.FOCUS
     private var scrolling = false
+    private var scrollTime = 0L
     var due: Long? = null
         private set
 
+    // Debounce ordinary bursts, but never let streaming updates move the hard deadline.
     fun event(key: WindowKey, change: Change, now: Long) {
-        // Echoes and continuous event streams must not start new retry batches.
-        val quiet = lastAction?.let { now - it >= 2_000 } == true &&
-            lastChange?.let { now - it >= 2_000 } != false
-        if (scrolling && key == window) {
-            // A stream of scroll/layout events may extend the no-click period.
-            val quietSince = lastChange ?: 0L
-            if (now - quietSince < 1_200) {
-                if (due != null) {
-                    lastChange = now
-                    due = maxOf(nextAllowed, now + 400)
-                }
-                return
-            }
+        if (key != window) reset(key)
+        if (scrolling) {
+            if (now - scrollTime < 1_500) return
             reset(key)
         }
-        if (key != window || (attempts >= 3 && fallback == null && quiet && change != Change.FOCUS)) {
-            reset(key)
-        }
-        if (change != Change.FOCUS) lastChange = now
-        if (attempts < 3 || fallback != null || due != null) {
-            due = maxOf(nextAllowed, now + 400)
-        }
+        val end = deadline ?: (now + 1_500).also { deadline = it }
+        val settle = if (change == Change.FOCUS) 300L else 400L
+        due = minOf(end, maxOf(nextAllowed, now + settle))
     }
 
     fun afterScroll(key: WindowKey, now: Long) {
         reset(key)
         scrolling = true
-        lastChange = now
-        nextAllowed = now + 450
-        due = nextAllowed
+        scrollTime = now
+        due = now + 450
     }
 
-    fun ready(now: Long): Boolean = due?.let { now >= it } == true
+    fun ready(now: Long) = due?.let { now >= it } == true
 
-    // Called only after the current window and focus have been checked again.
-    fun takeAction(field: Field, now: Long): Action? {
+    fun needsParent(field: Field) = stage == Action.PARENT && target?.matches(field) == true
+
+    fun nextAction(field: Field, now: Long, parent: Boolean, tap: Boolean): Action? {
         if (!ready(now)) return null
         if (scrolling) {
-            // One focus-only restoration. Never turn a swipe into an input click.
-            due = null
+            due = now + 1_500
             return Action.FOCUS
         }
-        val pending = fallback
-        fallback = null
-        lastAction = now
-        if (pending != null && pending.matches(field)) {
-            nextAllowed = now + 600L * attempts
-            due = if (attempts < 3) nextAllowed else null
-            return Action.CLICK
+        if (target?.matches(field) != true || target?.focusable != field.focusable) {
+            target = field
+            stage = Action.FOCUS
+            nextAllowed = 0
         }
-        if (attempts >= 3) {
-            due = null
+        if (now < nextAllowed) {
+            recheck(now)
             return null
         }
-        attempts++
-        fallback = field
-        nextAllowed = now + 400
-        due = nextAllowed
-        return Action.FOCUS
+        val action = when {
+            stage == Action.PARENT && !parent -> if (tap) Action.TAP else null
+            stage == Action.TAP && !tap -> null
+            else -> stage
+        }
+        stage = when (action) {
+            Action.FOCUS -> Action.CLICK
+            Action.CLICK -> Action.PARENT
+            Action.PARENT -> Action.TAP
+            Action.TAP, null -> Action.FOCUS
+        }
+        // A complete, rejected ladder backs off. Missing/replaced fields can start fresh.
+        val finished = stage == Action.FOCUS
+        nextAllowed = now + if (finished) 15_000L else 400L
+        deadline = now + 1_500
+        due = if (finished) deadline else nextAllowed
+        return action
     }
 
-    // Re-check a brief focus gain once before considering the loss resolved.
-    fun focused(now: Long) {
-        if (scrolling) return pause()
-        val last = lastAction
-        fallback = null
-        if (last != null && now - last < 1_500) {
-            nextAllowed = last + 1_500
-            due = nextAllowed
-        } else {
-            reset(window)
+    // Only called after confirming an unlocked, foreground app without text focus.
+    fun recheck(now: Long, missing: Boolean = false) {
+        if (scrolling) {
+            due = now + 1_500
+            return
         }
+        if (missing) {
+            target = null
+            stage = Action.FOCUS
+            nextAllowed = 0
+        }
+        deadline = now + 1_500
+        due = deadline
+    }
+
+    fun focused() {
+        if (scrolling) due = null else pause()
     }
 
     fun pause() {
+        target = null
+        stage = Action.FOCUS
         due = null
-        fallback = null
+        deadline = null
+        nextAllowed = 0
+        scrolling = false
     }
 
     fun reset(key: WindowKey? = null) {
         pause()
         window = key
-        scrolling = false
-        attempts = 0
-        lastAction = null
-        lastChange = null
-        nextAllowed = 0
+    }
+}
+
+internal object InputSafety {
+    fun sameArea(field: BoxBounds, parent: BoxBounds): Boolean {
+        if (!field.valid || !parent.valid) return false
+        val dx = maxOf(2, field.width / 12)
+        val dy = maxOf(2, field.height / 6)
+        return kotlin.math.abs(field.left - parent.left) <= dx &&
+            kotlin.math.abs(field.right - parent.right) <= dx &&
+            kotlin.math.abs(field.top - parent.top) <= dy &&
+            kotlin.math.abs(field.bottom - parent.bottom) <= dy
+    }
+
+    fun safeTap(field: BoxBounds, screen: BoxBounds, edge: Int): Boolean {
+        if (!field.valid || field.clip(screen) != field) return false
+        val x = field.left + field.width / 2
+        return field.width >= maxOf(2 * edge, screen.width / 4) &&
+            field.height >= edge / 2 && field.height <= screen.height / 3 &&
+            x in (screen.left + edge)..(screen.right - edge) &&
+            field.centerY in (screen.top + edge)..(screen.bottom - edge)
     }
 }
