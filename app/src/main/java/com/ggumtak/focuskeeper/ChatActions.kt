@@ -61,7 +61,7 @@ internal class ChatActions(
             }
         }
         visit(root, sending, null, 0)
-        return current() && (sending || complete)
+        return current()
     }
 
     private fun visit(node: AccessibilityNodeInfo, sending: Boolean, ancestor: Control?, depth: Int) {
@@ -145,7 +145,10 @@ internal class ChatActions(
         val node = controls[index]
         val down = command == Shortcut.STEP_DOWN || command == Shortcut.PAGE_DOWN
         val page = command == Shortcut.PAGE_DOWN || command == Shortcut.PAGE_UP
-        if (!node.refresh() || !node.usable() || !node.isScrollable || !validWindow()) return false
+        val expected = targets[index].box
+        fun fresh(gesture: Boolean) = node.refresh() && node.usable() && node.isScrollable &&
+            ScrollPolicy.validTarget(expected, node.box(), complete, gesture) && current()
+        if (!validWindow() || !fresh(gesture = !page)) return false
         if (page) {
             val directional = if (down) AccessibilityAction.ACTION_SCROLL_DOWN else AccessibilityAction.ACTION_SCROLL_UP
             val standard = if (down) AccessibilityAction.ACTION_SCROLL_FORWARD else AccessibilityAction.ACTION_SCROLL_BACKWARD
@@ -157,13 +160,13 @@ internal class ChatActions(
             if (action != null && node.performAction(action.id)) return true
         }
 
-        if (!node.refresh() || !node.usable() || !node.isScrollable) return false
+        if (!complete) return false
         val excluded = mutableListOf<BoxBounds>()
         for (field in avoid) {
             if (!field.refresh()) return false
             if (field.isVisibleToUser) excluded.add(field.box())
         }
-        val swipe = ScrollPolicy.swipe(node.box(), screen, excluded, unit, down, page) ?: return false
+        val swipe = ScrollPolicy.swipe(expected, screen, excluded, unit, down, page) ?: return false
         val path = Path().apply {
             moveTo(swipe.x.toFloat(), swipe.fromY.toFloat())
             lineTo(swipe.x.toFloat(), swipe.toY.toFloat())
@@ -172,7 +175,7 @@ internal class ChatActions(
             .addStroke(GestureDescription.StrokeDescription(path, 0L, if (page) 300L else 255L))
             .build()
         val area = BoxBounds(swipe.x, minOf(swipe.fromY, swipe.toY), swipe.x + 1, maxOf(swipe.fromY, swipe.toY) + 1)
-        return validWindow(area) && service.dispatchGesture(gesture, null, null)
+        return validWindow(area) && fresh(gesture = true) && service.dispatchGesture(gesture, null, null)
     }
 
     private fun candidate(control: Control, input: BoxBounds, refresh: Boolean = false): SendButton? {
@@ -204,7 +207,7 @@ internal class ChatActions(
             group = group.parent
         }
         if (control.nested && match != SendMatch.STOP) return null
-        return SendButton(box, !control.incomplete, true, node.isEnabled, match)
+        return SendButton(box, !control.incomplete, true, node.isEnabled, match, node.viewIdResourceName)
     }
 
     private fun nearby(input: BoxBounds): String {
@@ -271,7 +274,8 @@ internal class ChatActions(
         // Only the initial press ranks candidates. A failed click may revalidate
         // its original target once, never pick a new control or switch to the IME.
         val choice = if (prior == null) {
-            SendPolicy.pick(bounds, observed, unit, hasText, complete, containers[field])
+            SendPolicy.pick(bounds, observed, unit, hasText, complete, containers[field],
+                allowPosition = SendPolicy.composerField(field, screen))
         } else {
             prior.revalidate(field, observed, complete) ?: return skip(SendIssue.CHANGED, count)
         }
@@ -280,9 +284,9 @@ internal class ChatActions(
         if (choice != null) {
             val (control, button) = candidates[choice.index]
             target = control.node
-            picked = SendTarget(choice.method, button.box, target.className?.toString() ?: "?")
+            picked = SendTarget(choice.method, button.box, target.className?.toString() ?: "?", button.viewId)
             if (prior != null && !prior.canRetry(field, picked)) return skip(SendIssue.CHANGED, count)
-        } else if (prior == null && imeSend(input)) {
+        } else if (prior == null && SendPolicy.allowFallback(observed, complete) && imeSend(input)) {
             target = input
             picked = SendTarget(SendMatch.IME, bounds, input.className?.toString() ?: "?")
         } else {
@@ -311,7 +315,7 @@ internal class ChatActions(
             val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
             val tap = GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L)).build()
-            if (!current() || !sameSession()) return skip(SendIssue.CHANGED, search)
+            if (!validWindow(point) || !sameSession()) return skip(SendIssue.CHANGED, search)
             if (!service.dispatchGesture(tap, null, null)) return skip(SendIssue.REJECTED, search)
             return SendResult("클릭 미확인 · 탭 확인 중", search, prior.copy(tapped = true))
         }

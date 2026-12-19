@@ -10,7 +10,11 @@ import android.view.accessibility.AccessibilityWindowInfo
 
 @Suppress("DEPRECATION")
 internal fun AccessibilityNodeInfo.release() {
-    if (Build.VERSION.SDK_INT < 33) recycle()
+    if (Build.VERSION.SDK_INT < 33) try {
+        recycle()
+    } catch (error: IllegalStateException) {
+        Diagnostics.failure("노드 해제", error)
+    }
 }
 
 internal fun AccessibilityNodeInfo.strongInput(): Boolean =
@@ -53,7 +57,8 @@ private fun clearPath(
     key: WindowKey,
     windows: List<AccessibilityWindowInfo>,
 ): Boolean {
-    val layer = windows.firstOrNull { it.id == key.id }?.layer ?: Int.MIN_VALUE
+    // Accessibility actions address a node. A coordinate gesture needs a known surface.
+    val layer = windows.firstOrNull { it.id == key.id }?.layer ?: return false
     val rect = Rect(path.left, path.top, path.right, path.bottom)
     // A window's enclosing rectangle can cover the screen while its actual
     // touchable region (e.g. the two system bars) leaves the composer free.
@@ -179,7 +184,11 @@ internal fun AccessibilityService.resolveWindow(
         }
     } finally {
         roots.values.forEach { if (it !== retained) it?.release() }
-        list.forEach { it.recycle() }
+        list.forEach {
+            try { it.recycle() } catch (error: IllegalStateException) {
+                Diagnostics.failure("창 해제", error)
+            }
+        }
     }
 }
 
@@ -233,7 +242,7 @@ internal class InputScan(private val key: WindowKey, private val current: () -> 
     private fun describe(node: AccessibilityNodeInfo): String {
         val rect = Rect()
         node.getBoundsInScreen(rect)
-        return "${node.className ?: "?"} [${rect.left},${rect.top}][${rect.right},${rect.bottom}]"
+        return "${SendDiagnostics.className(node.className)} [${rect.left},${rect.top}][${rect.right},${rect.bottom}]"
     }
 
     fun report(picked: AccessibilityNodeInfo?) {

@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.hardware.input.InputManager
 import android.os.Handler
 import android.os.Looper
+import android.os.Build
 import android.os.Bundle
 import android.net.Uri
 import android.provider.Settings
@@ -114,6 +115,24 @@ private fun Context.serviceEnabled(): Boolean {
         .any { ComponentName.unflattenFromString(it.id) == target }
 }
 
+private fun Context.deviceLimits(): DeviceLimits {
+    val manager = getSystemService(android.app.ActivityManager::class.java)
+    return DeviceLimits(
+        restricted = Build.VERSION.SDK_INT >= 28 && runCatching {
+            manager?.isBackgroundRestricted
+        }.getOrNull() == true,
+        optimized = runCatching {
+            getSystemService(android.os.PowerManager::class.java)
+                ?.isIgnoringBatteryOptimizations(packageName)?.not()
+        }.getOrNull(),
+        afterStop = Build.VERSION.SDK_INT >= 35 && runCatching {
+            manager?.getHistoricalProcessStartReasons(1)?.firstOrNull()?.let {
+                it.pid == android.os.Process.myPid() && it.wasForceStopped()
+            }
+        }.getOrNull() == true,
+    )
+}
+
 class MainActivity : ComponentActivity() {
     private var refresh by mutableIntStateOf(0)
     private val updater by viewModels<Updater>()
@@ -193,14 +212,14 @@ class MainActivity : ComponentActivity() {
         var generation by remember { mutableIntStateOf(0) }
         var status by remember { mutableStateOf(KeyboardStatus(false, "확인 중")) }
         DisposableEffect(Unit) {
-            val manager = requireNotNull(getSystemService(InputManager::class.java))
+            val manager = getSystemService(InputManager::class.java)
             val listener = object : InputManager.InputDeviceListener {
                 override fun onInputDeviceAdded(deviceId: Int) { generation++ }
                 override fun onInputDeviceChanged(deviceId: Int) { generation++ }
                 override fun onInputDeviceRemoved(deviceId: Int) { generation++ }
             }
-            manager.registerInputDeviceListener(listener, Handler(Looper.getMainLooper()))
-            onDispose { manager.unregisterInputDeviceListener(listener) }
+            runCatching { manager?.registerInputDeviceListener(listener, Handler(Looper.getMainLooper())) }
+            onDispose { runCatching { manager?.unregisterInputDeviceListener(listener) } }
         }
         LaunchedEffect(refreshId, generation) {
             status = withContext(Dispatchers.IO) {
@@ -217,10 +236,14 @@ class MainActivity : ComponentActivity() {
         var apps by remember { mutableStateOf<List<InstalledApp>?>(null) }
         val listState = rememberLazyListState()
         val keyboard = keyboardStatus(refreshId)
-        val enabled = remember(refreshId) { serviceEnabled() }
+        var enabled by remember { mutableStateOf(Diagnostics.connected) }
         LaunchedEffect(refreshId) {
             val previous = apps
-            apps = withContext(Dispatchers.IO) { launchers(previous) }
+            enabled = withContext(Dispatchers.IO) { runCatching { serviceEnabled() }.getOrDefault(false) }
+            Diagnostics.limits = withContext(Dispatchers.IO) { deviceLimits() }
+            apps = withContext(Dispatchers.IO) {
+                runCatching { launchers(previous) }.getOrDefault(previous.orEmpty())
+            }
         }
         BackHandler(enabled = info) { info = false }
 
@@ -258,7 +281,7 @@ class MainActivity : ComponentActivity() {
                     if (info) {
                         val selected = settings.selected(apps?.any { it.defaultSelected } == true)
                         InfoScreen(lifecycle, keyboard, apps?.count { it.id in selected } ?: selected.size, updater, ::allowUpdates)
-                    } else SettingsScreen(enabled, keyboard, apps, listState, search, updater, ::allowUpdates) { search = it }
+                    } else SettingsScreen(enabled || Diagnostics.connected, keyboard, apps, listState, search, updater, ::allowUpdates) { search = it }
                 }
             }
         }

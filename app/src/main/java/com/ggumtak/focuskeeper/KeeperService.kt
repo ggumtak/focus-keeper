@@ -33,7 +33,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val input by lazy { requireNotNull(getSystemService(InputManager::class.java)) }
     private val power by lazy { requireNotNull(getSystemService(PowerManager::class.java)) }
     private val keyguard by lazy { requireNotNull(getSystemService(KeyguardManager::class.java)) }
-    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> configure() }
+    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        protect("설정 변경") { if (connected) configure() }
+    }
     private val revision = AtomicLong()
     @Volatile private var packages = emptySet<String>()
     @Volatile private var keyboardOnly = true
@@ -46,7 +48,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var options = ShortcutSettings()
     private val session = AtomicLong()
     private val screen = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
+        override fun onReceive(context: Context, intent: Intent) = protect("화면 상태") {
+            if (!connected) return@protect
             if (intent.action == Intent.ACTION_SCREEN_OFF) {
                 cancelPending()
             } else {
@@ -71,7 +74,17 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         }
     }
 
-    override fun onCreate() {
+    private inline fun protect(area: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (error: Exception) {
+            Diagnostics.failure(area, error)
+        }
+    }
+
+    private var receiverRegistered = false
+
+    override fun onCreate() = protect("서비스 시작") {
         super.onCreate()
         thread.start()
         worker = Handler(thread.looper)
@@ -81,21 +94,26 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
         }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        receiverRegistered = true
     }
 
-    override fun onServiceConnected() {
+    override fun onServiceConnected() = protect("서비스 연결") {
         super.onServiceConnected()
+        if (!::worker.isInitialized || !::configuration.isInitialized) {
+            Diagnostics.accessIssue = "서비스 초기화 실패"
+            return@protect
+        }
         Diagnostics.resetDelivery()
         Diagnostics.connected = true
         if (!connected) {
             connected = true
-            settings.registerOnSharedPreferenceChangeListener(listener)
-            input.registerInputDeviceListener(this, mainHandler)
+            protect("설정 감지") { settings.registerOnSharedPreferenceChangeListener(listener) }
+            protect("키보드 감지") { input.registerInputDeviceListener(this, mainHandler) }
         }
         configure()
     }
 
-    private fun configure() {
+    private fun configure(delay: Long = 0L) {
         // SharedPreferences notifies listeners on the UI thread, including during a tap.
         // Stop acting immediately, then do the package and accessibility IPC off that thread.
         val version = configVersion.incrementAndGet()
@@ -104,7 +122,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         packages = emptySet()
         cancelPending()
         configuration.removeCallbacksAndMessages(null)
-        configuration.post { applyConfiguration(version) }
+        configuration.postDelayed({ protect("서비스 설정") { applyConfiguration(version) } }, delay)
     }
 
     @Suppress("DEPRECATION")
@@ -118,12 +136,17 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     private fun applyConfiguration(version: Long) {
         try {
-            val enabled = enabledPackages()
+            val master = settings.getBoolean(MASTER, true)
             val only = settings.getBoolean(KEYBOARD, true)
-            val keyboard = runCatching { detectKeyboard().detected }.getOrElse {
-                Errors.record("keyboard", it)
+            val keyboard = master && try {
+                detectKeyboard().detected
+            } catch (error: Exception) {
+                Diagnostics.failure("키보드 감지", error)
                 false
             }
+            val selected = if (master) enabledPackages() else emptySet()
+            val enabled = if (ServicePolicy.listening(master, selected.isNotEmpty(), only, keyboard))
+                selected else emptySet()
             val shortcutsConfig = ShortcutSettings(
                 scroll = settings.getBoolean(SCROLL, true),
                 send = settings.getBoolean(SEND, true),
@@ -147,33 +170,40 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             }
             applyInfo()
             val actual = serviceInfo
-            val applied = actual != null && actual.eventTypes == info.eventTypes &&
-                actual.packageNames?.toSet() == info.packageNames?.toSet() &&
-                (actual.flags and AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS) != 0
-            if (!applied && enabled.isNotEmpty()) {
-                // Some implementations may ignore a package update. Keep the local
-                // allowlist authoritative even if we must subscribe without a filter.
-                info.packageNames = null
-                applyInfo()
-            } else if (actual != null && ((actual.flags and filter) != 0) != requested) {
-                applyInfo()
-            }
+            val packageMismatch = actual?.packageNames?.toSet() != info.packageNames?.toSet()
+            // Only broaden the event filter when the package list itself failed.
+            // A missing capability or flag cannot be repaired by receiving more events.
+            val fallback = packageMismatch && enabled.isNotEmpty()
+            val baseFlags = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            if (fallback) info.packageNames = null
+            if (fallback || actual == null || actual.eventTypes != info.eventTypes ||
+                actual.flags and baseFlags != baseFlags || ((actual.flags and filter) != 0) != requested
+            ) applyInfo()
             val readBack = serviceInfo
-            val capable = ((readBack?.capabilities ?: 0) and
-                AccessibilityServiceInfo.CAPABILITY_CAN_REQUEST_FILTER_KEY_EVENTS) != 0
-            val filtering = ((readBack?.flags ?: 0) and filter) != 0
-            val fallbackVerified = !applied && enabled.isNotEmpty() && readBack?.let {
-                it.packageNames.isNullOrEmpty() && it.eventTypes == info.eventTypes &&
-                    (it.flags and AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS) != 0
-            } == true
+            val caps = readBack?.capabilities ?: 0
+            val flags = readBack?.flags ?: 0
+            val required = AccessibilityServiceInfo.CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT or
+                AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES or
+                AccessibilityServiceInfo.CAPABILITY_CAN_REQUEST_FILTER_KEY_EVENTS
+            val capable = caps and AccessibilityServiceInfo.CAPABILITY_CAN_REQUEST_FILTER_KEY_EVENTS != 0
+            val filtering = flags and filter != 0
+            val applied = readBack != null && readBack.eventTypes == info.eventTypes &&
+                (enabled.isEmpty() || readBack.packageNames?.toSet() == subscriptions)
+            val fallbackVerified = fallback && readBack != null &&
+                readBack.packageNames.isNullOrEmpty() && readBack.eventTypes == info.eventTypes
+            val issue = ServicePolicy.accessIssue(caps, required, flags, baseFlags, filter,
+                requested, applied || fallbackVerified)
             mainHandler.post {
-                if (version == configVersion.get()) {
+                protect("서비스 적용") {
+                    if (!connected || version != configVersion.get()) return@protect
                     keyboardOnly = only
                     attached = keyboard
                     Diagnostics.serviceKeyboard = keyboard
                     options = shortcutsConfig
                     packages = enabled
-                    Diagnostics.filterState(requested, capable, filtering, enabled)
+                    Diagnostics.accessIssue = issue
+                    Diagnostics.filterState(requested, capable, filtering, selected)
                     Diagnostics.activeCount = enabled.size
                     Diagnostics.filter = when {
                         enabled.isEmpty() -> "중지"
@@ -185,36 +215,72 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 }
             }
         } catch (error: Exception) {
-            if (version == configVersion.get()) Diagnostics.filter = "설정 실패"
+            mainHandler.post {
+                protect("서비스 설정 실패") {
+                    if (version == configVersion.get()) {
+                        Diagnostics.filter = "설정 실패"
+                        Diagnostics.accessIssue = "서비스 설정 실패"
+                        Diagnostics.failure("서비스 설정", error)
+                    }
+                }
+            }
             Errors.record("settings", error)
         }
     }
 
-    private fun updateKeyboard() {
-        if (!connected) return
-        configuration.post {
-            val detected = runCatching { detectKeyboard().detected }.getOrDefault(false)
-            mainHandler.post { if (connected && detected != attached) configure() }
+    private val probeKeyboard = Runnable {
+        protect("키보드 재확인") {
+            val version = configVersion.get()
+            val detected = detectKeyboard().detected
+            mainHandler.post {
+                protect("키보드 변경 적용") {
+                    if (connected && version == configVersion.get() && detected != attached) configure()
+                }
+            }
         }
     }
 
-    override fun onConfigurationChanged(newConfig: Configuration) {
+    private fun updateKeyboard(removed: Boolean = false) {
+        if (!connected || !settings.getBoolean(MASTER, true)) return
+        if (removed) {
+            // Invalidate pending gestures immediately, before the new device inventory.
+            configure(delay = 180L)
+        } else {
+            // Other configuration changes need not reset held keys or rescan all apps.
+            configuration.removeCallbacks(probeKeyboard)
+            configuration.postDelayed(probeKeyboard, 180L)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) = protect("기기 설정") {
         super.onConfigurationChanged(newConfig)
         updateKeyboard()
     }
 
-    override fun onInputDeviceAdded(deviceId: Int) = updateKeyboard()
-    override fun onInputDeviceRemoved(deviceId: Int) {
+    override fun onInputDeviceAdded(deviceId: Int) = protect("장치 연결") { updateKeyboard() }
+
+    override fun onInputDeviceRemoved(deviceId: Int) = protect("장치 해제") {
         shortcuts.releaseDevice(deviceId)
         ctrlKeys.releaseDevice(deviceId)
-        updateKeyboard()
+        updateKeyboard(removed = true)
     }
-    override fun onInputDeviceChanged(deviceId: Int) {
+
+    override fun onInputDeviceChanged(deviceId: Int) = protect("장치 변경") {
         ctrlKeys.releaseDevice(deviceId)
         updateKeyboard()
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (packages.isEmpty()) return false
+        return try {
+            handleKey(event)
+        } catch (error: Exception) {
+            Diagnostics.failure("키 입력", error)
+            false
+        }
+    }
+
+    private fun handleKey(event: KeyEvent): Boolean {
         Diagnostics.keyReceived()
         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
         val down = event.action == KeyEvent.ACTION_DOWN
@@ -288,7 +354,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             consumed
         } catch (error: Exception) {
             Diagnostics.history.record(pkg ?: "?", false, key, modifiers, down, repeat, "키 처리 오류")
-            worker.post { Errors.record("filter", error) }
+            Diagnostics.failure("키 필터", error)
             false
         }
     }
@@ -302,13 +368,13 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     private data class Command(
         val key: WindowKey, val shortcut: Shortcut, val ticket: ShortcutHistory.Entry?, val stamp: Long,
-        val inputStamp: Long, val deadline: Long,
+        val inputStamp: Long, val configurationStamp: Long, val deadline: Long,
     )
 
     private fun queueShortcut(key: WindowKey, shortcut: Shortcut, ticket: ShortcutHistory.Entry?) {
-        val command = Command(key, shortcut, ticket, session.get(), inputRevision.get(),
+        val command = Command(key, shortcut, ticket, session.get(), inputRevision.get(), revision.get(),
             now() + if (shortcut == Shortcut.SEND) 2_000L else 550L)
-        worker.post { execute(command) }
+        worker.post { protect("단축키") { execute(command) } }
     }
 
     private fun execute(command: Command, prior: SendAttempt? = null) {
@@ -317,8 +383,11 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val ticket = command.ticket
         fun report(reason: String, search: String? = null, failed: Boolean = sending) =
             Diagnostics.history.update(ticket, reason, search, failedSend = failed)
-        fun valid() = (prior != null || session.get() == command.stamp) && now() <= command.deadline &&
-            (!sending || command.inputStamp == inputRevision.get())
+        fun valid() = now() <= command.deadline && ServicePolicy.commandCurrent(
+            command.configurationStamp == revision.get(), session.get() == command.stamp,
+            prior != null, !sending || command.inputStamp == inputRevision.get(),
+        )
+        if (command.configurationStamp != revision.get()) return report("화면 또는 설정 변경")
         if (sending && pendingSend != null && ticket != pendingSend) return report("이전 전송 확인 중")
         if (prior != null) pendingSend = null
         try {
@@ -326,7 +395,12 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             val front = resolveWindow(packages, key, onBlocked = Diagnostics::blocked)
                 ?: return report("대상 창 확인 실패")
             val root = front.root
-            val actions = ChatActions(this, key, root, ::valid) { path -> stillForeground(key, path) }
+            val actions = try {
+                ChatActions(this, key, root, ::valid) { path -> stillForeground(key, path) }
+            } catch (error: Exception) {
+                root.release()
+                throw error
+            }
             try {
                 if (front.key != key) return report("활성 창 변경")
                 if (!actions.scan(sending) || !valid() || !available(key)) return report("화면 탐색 중 변경")
@@ -344,7 +418,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                         pendingSend = ticket
                         // Never keep nodes across a click. A rejected click may still have sent.
                         val followup = command.copy(deadline = now() + 1_700L)
-                        worker.postDelayed({ execute(followup, next) }, 500L)
+                        worker.postDelayed({ protect("전송 확인") { execute(followup, next) } }, 500L)
                     }
                     if (prior == null && next == null) return
                     cycle.reset(key)
@@ -358,11 +432,11 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 scheduledRevision = revision.get()
                 schedule()
             } finally {
-                actions.release()
-                root.release()
+                try { actions.release() } finally { root.release() }
             }
         } catch (error: Exception) {
             report("단축키 동작 오류")
+            Diagnostics.failure("단축키", error)
             Errors.record("shortcut", error)
         }
     }
@@ -381,7 +455,11 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent) {
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) = protect("창 이벤트") {
+        if (event != null && packages.isNotEmpty()) acceptEvent(event)
+    }
+
+    private fun acceptEvent(event: AccessibilityEvent) {
         val app = event.packageName?.toString() ?: return
         val owner = AppAliases.canonical(app)
         if (owner !in packages) return
@@ -480,14 +558,13 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         }
         if (front == null) {
             pendingVerification = null
-            cycle.pause()
-            if (!blocked) {
+            if (blocked) cycle.pause() else {
                 Diagnostics.checked("활성 창 정보 없음", inApp = false)
                 // A window transition may briefly leave both root sources empty.
                 if (retryMissing) {
                     retryMissing = false
                     cycle.recheck(now())
-                }
+                } else cycle.pause()
             }
             return
         }
@@ -581,8 +658,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 parent?.release()
             }
         } finally {
-            scan.release(root)
-            root.release()
+            try { scan.release(root) } finally { root.release() }
         }
     }
 
@@ -606,21 +682,25 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         shortcuts.clear()
         ctrlKeys.clear()
         revision.incrementAndGet()
+        if (!::worker.isInitialized) return
         worker.removeCallbacksAndMessages(null)
         worker.post {
-            current = null
-            Diagnostics.history.update(pendingSend, "화면 또는 설정 변경", failedSend = true)
-            pendingSend = null
-            pendingVerification = null
-            memory.clear()
-            cycle.reset()
+            protect("예약 작업 취소") {
+                current = null
+                Diagnostics.history.update(pendingSend, "화면 또는 설정 변경", failedSend = true)
+                pendingSend = null
+                pendingVerification = null
+                memory.clear()
+                cycle.reset()
+            }
         }
     }
 
-    private inline fun guarded(block: () -> Unit) {
+    private inline fun guarded(block: () -> Unit): Unit = protect("포커스 작업") {
         try {
             block()
         } catch (error: Exception) {
+            Diagnostics.failure("포커스 확인", error)
             Diagnostics.checked("서비스 오류")
             worker.removeCallbacks(runCheck)
             val key = current
@@ -635,41 +715,43 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     private fun now() = SystemClock.uptimeMillis()
 
-    override fun onInterrupt() {
+    override fun onInterrupt() = protect("서비스 중단") {
         cancelPending()
-        wakeForeground()
+        if (connected) wakeForeground()
+    }
+
+    private fun disconnect() {
+        val wasConnected = connected
+        connected = false
+        configVersion.incrementAndGet()
+        packages = emptySet()
+        Diagnostics.connected = false
+        Diagnostics.accessIssue = null
+        Diagnostics.resetDelivery()
+        Diagnostics.activeCount = 0
+        Diagnostics.filter = "연결 대기"
+        if (::configuration.isInitialized) configuration.removeCallbacksAndMessages(null)
+        protect("작업 정리") { cancelPending() }
+        if (wasConnected) {
+            protect("설정 감지 종료") { settings.unregisterOnSharedPreferenceChangeListener(listener) }
+            protect("장치 감지 종료") { input.unregisterInputDeviceListener(this) }
+        }
     }
 
     override fun onUnbind(intent: Intent): Boolean {
-        connected = false
-        settings.unregisterOnSharedPreferenceChangeListener(listener)
-        input.unregisterInputDeviceListener(this)
-        Diagnostics.filter = "연결 대기"
-        Diagnostics.connected = false
-        Diagnostics.resetDelivery()
-        Diagnostics.activeCount = 0
-        configVersion.incrementAndGet()
-        packages = emptySet()
-        cancelPending()
-        return super.onUnbind(intent)
+        protect("서비스 연결 해제") { disconnect() }
+        return try {
+            super.onUnbind(intent)
+        } catch (error: Exception) {
+            Diagnostics.failure("서비스 연결 해제", error)
+            false
+        }
     }
 
     override fun onDestroy() {
-        if (connected) {
-            settings.unregisterOnSharedPreferenceChangeListener(listener)
-            input.unregisterInputDeviceListener(this)
-        }
-        connected = false
-        Diagnostics.connected = false
-        Diagnostics.resetDelivery()
-        Diagnostics.activeCount = 0
-        Diagnostics.filter = "연결 대기"
-        unregisterReceiver(screen)
-        configVersion.incrementAndGet()
-        configuration.removeCallbacksAndMessages(null)
-        packages = emptySet()
-        cancelPending()
-        thread.quitSafely()
-        super.onDestroy()
+        protect("서비스 종료") { disconnect() }
+        if (receiverRegistered) protect("화면 감지 종료") { unregisterReceiver(screen) }
+        protect("작업 스레드 종료") { thread.quitSafely() }
+        protect("서비스 종료") { super.onDestroy() }
     }
 }

@@ -55,10 +55,9 @@ internal fun UpdateControls(updater: Updater, allowUpdates: () -> Unit, compact:
                     style = MaterialTheme.typography.titleMedium)
                 Button(onClick = updater::start) { Text("업데이트") }
             }
-            if (!release?.notes.isNullOrBlank()) {
-                Text(release?.notes.orEmpty(), style = MaterialTheme.typography.bodySmall,
-                    maxLines = if (compact) 2 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
-            }
+            val notes = release?.notes.orEmpty().ifBlank { "릴리스 설명이 없어요." }
+            Text("변경 사항 · $notes", style = MaterialTheme.typography.bodySmall,
+                maxLines = if (compact) 2 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
             if (!compact) TextButton(onClick = { updater.check() }) { Text("업데이트 확인") }
         }
         Phase.DOWNLOADING, Phase.PAUSED -> {

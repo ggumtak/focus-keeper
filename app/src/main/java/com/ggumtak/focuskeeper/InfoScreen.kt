@@ -35,7 +35,7 @@ internal fun InfoScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf("") }
-    fun snapshot() = Diagnostics.report(context.settings.getBoolean(MASTER, true), keyboard, selected)
+    fun snapshot() = Diagnostics.report(context.settings.getBoolean(MASTER, true), keyboard, selected, BuildConfig.VERSION_NAME)
     var report by remember { mutableStateOf(snapshot()) }
     LaunchedEffect(lifecycle, keyboard, selected) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -62,13 +62,14 @@ internal fun InfoScreen(
             OutlinedButton(onClick = {
                 copied = runCatching {
                     val clipboard = requireNotNull(context.getSystemService(ClipboardManager::class.java))
-                    clipboard.setPrimaryClip(ClipData.newPlainText("포커스 키퍼 진단", snapshot()))
-                    "진단을 복사했어요."
+                    val summary = Diagnostics.report(context.settings.getBoolean(MASTER, true), keyboard, selected, BuildConfig.VERSION_NAME, compact = true)
+                    clipboard.setPrimaryClip(ClipData.newPlainText("포커스 키퍼 진단", summary))
+                    "공유용 진단 요약을 복사했어요."
                 }.getOrDefault("클립보드에 복사할 수 없어요.")
             }) { Text("진단 복사") }
             if (copied.isNotEmpty()) Text(copied)
             Text(report, style = MaterialTheme.typography.bodySmall)
-            Text("최근 1분 시도는 포커스 복원 횟수예요. 오류 로그를 복사하면 진단과 오류 기록이 함께 복사돼요.",
+            Text("진단 복사는 최근 전송 실패를 포함한 요약이에요. 오류 로그 복사는 전체 진단과 오류 기록을 포함해요.",
                 style = MaterialTheme.typography.bodySmall)
             OutlinedButton(onClick = {
                 scope.launch {

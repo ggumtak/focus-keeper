@@ -14,6 +14,35 @@ class ChatPolicyTest {
     private val unit = 80
     private val button = SendButton(BoxBounds(810, 1610, 890, 1690), true, true, true, SendMatch.LABEL)
 
+    @Test fun partialScanAllowsOnlyNativePageActionsAndMovedTargetsAreRejected() {
+        assertTrue(ScrollPolicy.validTarget(chat, chat, complete = false, gesture = false))
+        assertFalse(ScrollPolicy.validTarget(chat, chat, complete = false, gesture = true))
+        assertTrue(ScrollPolicy.validTarget(chat, chat, complete = true, gesture = true))
+        assertFalse(ScrollPolicy.validTarget(chat, chat.copy(top = 20), complete = true, gesture = false))
+    }
+
+    @Test fun noBlindFallbackForSearchOrDisabledSendOrAnIncompleteTree() {
+        val unknown = button.copy(match = SendMatch.NONE)
+        val disabled = button.copy(enabled = false)
+        assertFalse(SendPolicy.composerField(field.copy(viewId = "app:id/query_input"), screen))
+        assertFalse(SendPolicy.composerField(field.copy(top = 30, bottom = 110), screen))
+        assertTrue(SendPolicy.composerField(field, screen))
+        assertNull(SendPolicy.pick(input, listOf(unknown), unit, true, allowPosition = false))
+        assertEquals(SendMatch.LABEL, SendPolicy.pick(input, listOf(button), unit, true, allowPosition = false)?.method)
+        assertNull(SendPolicy.pick(input, listOf(unknown, disabled), unit, true))
+        assertFalse(SendPolicy.allowFallback(listOf(disabled), true))
+        assertFalse(SendPolicy.allowFallback(emptyList(), false))
+        assertTrue(SendPolicy.allowFallback(emptyList(), true))
+    }
+
+    @Test fun fallbackTapRequiresSameViewIdEvenWhenCoordinatesAndClassAreReused() {
+        val target = SendTarget(SendMatch.LABEL, button.box, "View", "send")
+        val attempt = SendAttempt(field, target, false)
+        assertNull(attempt.revalidate(field, listOf(button.copy(viewId = "other")), true))
+        assertFalse(attempt.canRetry(field, target.copy(viewId = null)))
+        assertTrue(attempt.canRetry(field, target))
+    }
+
     @Test fun prefersLargeVisibleChatAboveComposer() {
         val list = ScrollTarget(chat, true, true, true)
         val parent = list.copy(box = screen)

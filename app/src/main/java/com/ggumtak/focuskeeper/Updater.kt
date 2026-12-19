@@ -130,7 +130,8 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
             return
         }
         val due = updateDue(prefs.getLong("last", 0L), System.currentTimeMillis())
-        change { UpdateState(if (due) Phase.QUIET else if (next == null) Phase.IDLE else Phase.AVAILABLE, next) }
+        val phase = restoredPhase(due, next, prefs.getInt("confirmedCode", -1), BuildConfig.VERSION_CODE)
+        change { UpdateState(phase, next) }
         if (due) fetch()
     }
 
@@ -149,11 +150,12 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
 
     private suspend fun fetch() {
         // Count attempts too, so repeated opens during an outage don't hammer GitHub.
-        if (!prefs.edit().putLong("last", System.currentTimeMillis()).commit())
+        if (!prefs.edit().remove("confirmedCode").putLong("last", System.currentTimeMillis()).commit())
             throw UpdateFailure(UpdateProblem.SPACE)
         val next = checkUpdate()
         val editor = prefs.edit().putString("tag", next?.tag).putString("notes", next?.notes)
             .putLong("bytes", next?.bytes ?: 0L)
+            .putInt("confirmedCode", if (next == null) BuildConfig.VERSION_CODE else -1)
         if (!editor.commit()) throw UpdateFailure(UpdateProblem.SPACE)
         change { it.checked(next) }
     }
@@ -189,7 +191,13 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun openingSettings() {
-        state = state.openSettings()
+        val next = state.openSettings()
+        if (next == state) return
+        // Only an explicit trip to Settings can resume an install after process death.
+        // Preferences are already loaded. apply queues the write before Activity.onStop.
+        prefs.edit().putString("permission", next.release?.tag)
+            .putLong("savedAt", System.currentTimeMillis()).apply()
+        state = next
     }
 
     fun settingsReturned() {
@@ -200,6 +208,7 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
 
     private suspend fun continueAfterSettings(release: Release) {
         val allowed = app.packageManager.canRequestPackageInstalls()
+        prefs.edit().remove("permission").apply()
         change { it.returned(allowed) }
         if (allowed) verifyAndInstall(release)
     }
@@ -211,13 +220,12 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
             app.verifyDownload(files, release)
             val allowed = app.packageManager.canRequestPackageInstalls()
             if (!allowed) {
-                if (!prefs.edit().putString("permission", release.tag)
-                        .putLong("savedAt", System.currentTimeMillis()).commit())
-                    throw UpdateFailure(UpdateProblem.SPACE)
                 retain = true
                 change { it.verified(false) }
                 return
             }
+            // PackageInstaller stages its own copy while the verified APK still exists.
+            if (!hasStagingSpace(files.apk.usableSpace, release.bytes)) throw UpdateFailure(UpdateProblem.SPACE)
             change { it.verified(true) }
             val id = app.installDownload(files) { session ->
                 if (!prefs.edit().remove("permission").putInt("session", session).commit())

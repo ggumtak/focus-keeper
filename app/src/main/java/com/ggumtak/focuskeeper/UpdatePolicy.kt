@@ -19,6 +19,15 @@ internal fun isNewer(tag: String, installed: Int): Boolean {
 
 internal fun updateDue(last: Long, now: Long) = last == 0L || now - last >= DAY_MS
 
+internal fun restoredPhase(due: Boolean, newer: Release?, confirmedCode: Int, installed: Int) = when {
+    due -> Phase.QUIET
+    newer != null -> Phase.AVAILABLE
+    confirmedCode == installed -> Phase.CURRENT
+    else -> Phase.IDLE
+}
+
+internal fun hasStagingSpace(usable: Long, bytes: Long) = usable >= bytes
+
 internal fun shortNotes(body: String): String {
     val text = body.trim().take(4096).replace(Regex("""(?m)^#{1,6}\s+"""), "")
         .replace(Regex("""\[([^\]\n]+)]\([^)]+\)"""), "$1")
@@ -50,7 +59,7 @@ internal enum class UpdateProblem(val message: String) {
     CHECKSUM("설치 파일의 SHA-256 값이 일치하지 않아요."),
     PACKAGE("포커스 키퍼의 설치 파일이 아니에요."),
     VERSION("설치된 버전보다 높지 않거나 릴리스 버전과 달라요."),
-    SIGNER("설치된 앱과 서명 인증서가 일치하지 않아요."),
+    SIGNER("서명이 달라 설치를 중단했어요. 앱을 삭제하지 말고 배포본의 서명을 확인해 주세요."),
     INVALID("설치 파일을 검증할 수 없어요."),
     PERMISSION("설치 권한이 필요해요. ‘이 출처 허용’을 켜 주세요."),
     CANCELLED("업데이트 설치를 취소했어요."),
@@ -90,13 +99,12 @@ internal data class UpdateState(
     fun checked(newer: Release?): UpdateState = when {
         phase != Phase.QUIET && phase != Phase.CHECKING -> this
         newer != null -> UpdateState(Phase.AVAILABLE, newer)
-        phase == Phase.QUIET -> UpdateState(Phase.IDLE)
         else -> UpdateState(Phase.CURRENT)
     }
 
     fun start(): UpdateState = when {
         phase !in setOf(Phase.AVAILABLE, Phase.ERROR, Phase.PAUSED) -> this
-        release == null -> UpdateState(Phase.CHECKING)
+        release == null || problem == UpdateProblem.SIGNER -> UpdateState(Phase.CHECKING)
         problem == UpdateProblem.PERMISSION -> UpdateState(Phase.VERIFYING, release)
         else -> UpdateState(Phase.DOWNLOADING, release)
     }

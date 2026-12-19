@@ -80,6 +80,7 @@ internal class FocusCycle {
     private var stage = Action.FOCUS
     private var scrolling = false
     private var scrollTime = 0L
+    private var checksLeft = 0
     var due: Long? = null
         private set
 
@@ -90,6 +91,7 @@ internal class FocusCycle {
             if (now - scrollTime < 1_500) return
             reset(key)
         }
+        checksLeft = 2
         val end = deadline ?: (now + 1_500).also { deadline = it }
         val settle = if (change == Change.FOCUS) 300L else 400L
         due = minOf(end, maxOf(nextAllowed, now + settle))
@@ -109,7 +111,7 @@ internal class FocusCycle {
     fun nextAction(field: Field, now: Long, parent: Boolean, tap: Boolean): Action? {
         if (!ready(now)) return null
         if (scrolling) {
-            due = now + 1_500
+            due = null
             return Action.FOCUS
         }
         if (target?.matches(field) != true || target?.focusable != field.focusable) {
@@ -140,12 +142,14 @@ internal class FocusCycle {
         return action
     }
 
-    // Only called after confirming an unlocked, foreground app without text focus.
+    // Bound settling checks per burst. Streaming content events renew this allowance.
     fun recheck(now: Long, missing: Boolean = false) {
-        if (scrolling) {
-            due = now + 1_500
+        if (scrolling || checksLeft == 0) {
+            due = null
+            deadline = null
             return
         }
+        checksLeft--
         if (missing) {
             target = null
             stage = Action.FOCUS
@@ -166,6 +170,7 @@ internal class FocusCycle {
         deadline = null
         nextAllowed = 0
         scrolling = false
+        checksLeft = 0
     }
 
     fun reset(key: WindowKey? = null) {

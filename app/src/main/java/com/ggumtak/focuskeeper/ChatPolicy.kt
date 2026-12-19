@@ -35,6 +35,11 @@ internal object ScrollPolicy {
         }
     }
 
+    // A native page action addresses the node itself. A swipe needs the entire
+    // input exclusion list, and neither should use a target that has moved.
+    fun validTarget(expected: BoxBounds, actual: BoxBounds, complete: Boolean, gesture: Boolean) =
+        expected == actual && (complete || !gesture)
+
     fun swipe(
         container: BoxBounds, screen: BoxBounds, fields: List<BoxBounds>, edge: Int,
         down: Boolean, page: Boolean,
@@ -74,13 +79,15 @@ internal enum class SendMatch(val label: String) {
 
 internal data class SendButton(
     val box: BoxBounds, val clickable: Boolean, val visible: Boolean, val enabled: Boolean,
-    val match: SendMatch,
+    val match: SendMatch, val viewId: String? = null,
 )
 
 internal data class SendChoice(val index: Int, val method: SendMatch)
 
-internal data class SendTarget(val method: SendMatch, val box: BoxBounds, val type: String) {
-    fun summary() = "${method.label} $type [${box.left},${box.top}][${box.right},${box.bottom}]"
+internal data class SendTarget(
+    val method: SendMatch, val box: BoxBounds, val type: String, val viewId: String? = null,
+) {
+    fun summary() = "${method.label} ${SendDiagnostics.className(type)} [${box.left},${box.top}][${box.right},${box.bottom}]"
 }
 
 internal data class SendAttempt(
@@ -97,7 +104,7 @@ internal data class SendAttempt(
         val index = buttons.indices.singleOrNull { i ->
             val button = buttons[i]
             button.enabled && button.visible && button.clickable && button.box == target.box &&
-                button.match == expected
+                button.match == expected && button.viewId == target.viewId
         } ?: return null
         return SendChoice(index, target.method)
     }
@@ -108,12 +115,20 @@ internal data class SendAttempt(
 internal object SendPolicy {
     inline fun hasContent(showingHint: Boolean, empty: () -> Boolean) = !showingHint && !empty()
 
+    fun composerField(field: Field, screen: BoxBounds): Boolean {
+        val id = field.viewId.orEmpty().substringAfterLast('/').lowercase()
+        return field.bounds.centerY >= screen.centerY && "search" !in id && "query" !in id
+    }
+
+    fun allowFallback(buttons: List<SendButton>, complete: Boolean) = complete && buttons.none {
+        it.visible && (it.match == SendMatch.ID || it.match == SendMatch.LABEL || it.match == SendMatch.STOP)
+    }
+
     // ACTION_IME_ENTER is often advertised without a label. An explicit
     // unrelated action (Search, Next, etc.) must still be left alone.
     fun imeCandidate(field: Field, screen: BoxBounds, advertised: Boolean, actionLabel: CharSequence?): Boolean {
-        val id = field.viewId.orEmpty().substringAfterLast('/').lowercase()
         val label = actionLabel?.toString()?.trim()?.lowercase().orEmpty()
-        return advertised && field.bounds.centerY >= screen.centerY && "search" !in id && "query" !in id &&
+        return advertised && composerField(field, screen) &&
             (label.isEmpty() || label in labels)
     }
 
@@ -202,7 +217,7 @@ internal object SendPolicy {
 
     fun pick(
         input: BoxBounds, buttons: List<SendButton>, unit: Int, hasText: Boolean, complete: Boolean = true,
-        container: BoxBounds? = null,
+        container: BoxBounds? = null, allowPosition: Boolean = true,
     ): SendChoice? {
         if (!hasText || generating(input, buttons, unit)) return null
         val usable = buttons.indices.filter { i ->
@@ -211,7 +226,7 @@ internal object SendPolicy {
         }
         val known = usable.filter { buttons[it].match == SendMatch.ID || buttons[it].match == SendMatch.LABEL }
         if (known.isEmpty()) {
-            if (!complete) return null
+            if (!allowPosition || !allowFallback(buttons, complete)) return null
             val right = usable.filter { positional(input, buttons[it].box, unit, container) }
             val index = right.singleOrNull() ?: container?.let { area ->
                 right.singleOrNull { corner(input, buttons[it].box, area, unit) }

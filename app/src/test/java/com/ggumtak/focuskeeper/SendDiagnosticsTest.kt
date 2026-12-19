@@ -18,6 +18,14 @@ class SendDiagnosticsTest {
         }
     }
 
+    @Test fun onlyBoundedClassNamesReachReports() {
+        assertEquals("android.widget.Button", SendDiagnostics.className("android.widget.Button"))
+        assertEquals("?", SendDiagnostics.className("Free text\nsecond line"))
+        assertEquals("?", SendDiagnostics.className("a".repeat(500)))
+        val target = SendTarget(SendMatch.ID, BoxBounds(1, 2, 3, 4), "Private text", "tag")
+        assertEquals("ID ? [1,2][3,4]", target.summary())
+    }
+
     @Test fun compactRowsNeverIncludeThePackageOrFreeFormTestTags() {
         val bounds = BoxBounds(820, 2100, 955, 2240)
         val row = SendDiagnostics.control("android.widget.ImageButton", "chat.pkg:id/submit_prompt",

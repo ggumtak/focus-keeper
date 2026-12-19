@@ -5,7 +5,7 @@ plugins {
 
 val ref = providers.environmentVariable("GITHUB_REF").orNull.orEmpty()
 val tagged = ref.startsWith("refs/tags/")
-val appVersion = if (tagged) ref.removePrefix("refs/tags/v") else "0.0.1"
+val appVersion = if (tagged) ref.removePrefix("refs/tags/v") else "1.3.0"
 require(appVersion.matches(Regex("""(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)"""))) {
     "Expected a vX.Y.Z tag with minor and patch in 0..99"
 }

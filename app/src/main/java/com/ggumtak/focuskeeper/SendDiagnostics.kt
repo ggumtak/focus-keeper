@@ -18,6 +18,10 @@ internal object SendDiagnostics {
     )
     private val identifier = Regex("[A-Za-z_][A-Za-z0-9_$]{0,79}")
 
+    private val classPattern = Regex("[A-Za-z_][A-Za-z0-9_.$]{0,119}")
+
+    fun className(value: CharSequence?) = value?.toString()?.takeIf(classPattern::matches) ?: "?"
+
     // Match the entire description first. Never leak a prefix of a private
     // phrase such as "Send to ...", or a free-form Compose test tag.
     fun description(value: CharSequence?): String {

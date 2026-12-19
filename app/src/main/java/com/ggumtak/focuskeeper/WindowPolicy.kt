@@ -62,7 +62,7 @@ internal class WindowPolicy(private val width: Int, private val height: Int, pri
         val focused = apps.firstOrNull { it.focused && owner(it) != null }
         val active = apps.firstOrNull { it.active && owner(it)?.let(selected::contains) == true }
         val app = focused?.let(::owner) ?: active?.let(::owner) ?: fallback?.app
-            ?: hint?.app ?: return WindowDecision.Unavailable
+            ?: return WindowDecision.Unavailable
         if (app !in selected) return WindowDecision.Unavailable
         val owned = apps.filter { owner(it) == app }
         if (focused == null && active == null && fallback != null && owned.none { it.id == fallback.id }) {
@@ -77,7 +77,7 @@ internal class WindowPolicy(private val width: Int, private val height: Int, pri
         val popup = primary != null && primary.area < largest.area * 0.75 &&
             primary.bounds.clip(largest.bounds).valid
         val main = if (primary == null || popup) largest else primary
-        if (popup && primary != null && primary.focused && hasEditor(primary)) {
+        if (popup && primary.focused && hasEditor(primary)) {
             return WindowDecision.Block("입력란이 있는 팝업에 포커스", primary)
         }
         return WindowDecision.Allow(WindowKey(app, main.id), main.bounds.width.takeIf { it > 0 } ?: width)

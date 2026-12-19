@@ -73,13 +73,30 @@ class UpdatePolicyTest {
         assertTrue(updateDue(now, now + DAY_MS))
         assertFalse(updateDue(now, now - 1))
         val quiet = UpdateState(Phase.QUIET)
-        assertEquals(Phase.IDLE, quiet.checked(null).phase)
+        assertEquals(Phase.CURRENT, quiet.checked(null).phase)
         assertEquals(Phase.IDLE, quiet.failed(UpdateProblem.NETWORK).phase)
         assertEquals(offered, quiet.checked(release))
         assertEquals(offered, quiet.copy(release = release).failed(UpdateProblem.LIMIT))
         val manual = UpdateState(Phase.CHECKING)
         assertEquals(Phase.CURRENT, manual.checked(null).phase)
         assertEquals(Phase.CHECKING, manual.failed(UpdateProblem.LIMIT).start().phase)
+    }
+
+    @Test fun onlyRestoreCurrentAfterSuccessfulCheckForThisBuild() {
+        assertEquals(Phase.CURRENT, restoredPhase(false, null, 10300, 10300))
+        assertEquals(Phase.IDLE, restoredPhase(false, null, -1, 10300))
+        assertEquals(Phase.IDLE, restoredPhase(false, null, 10202, 10300))
+        assertEquals(Phase.QUIET, restoredPhase(true, null, 10300, 10300))
+        assertEquals(Phase.AVAILABLE, restoredPhase(false, release, -1, 10000))
+    }
+
+    @Test fun installerNeedsAnotherCopyAndBadSignatureRetryFetchesMetadata() {
+        assertFalse(hasStagingSpace(999L, 1000L))
+        assertTrue(hasStagingSpace(1000L, 1000L))
+        assertEquals(Phase.CHECKING, offered.start().downloaded().failed(UpdateProblem.SIGNER).start().phase)
+        val denied = offered.start().downloaded().verified(false).openSettings().returned(false)
+        assertEquals(denied, denied.openSettings())
+        assertEquals(denied, denied.returned(true))
     }
 
     @Test fun cancellingIgnoresLateProgressAndRestartsCleanlyOnResume() {

@@ -27,30 +27,27 @@ class FocusCycleTest {
         assertEquals(Action.CLICK, act(3000))
     }
 
-    @Test fun disabledOrMissingComposerNeedsNoNewEventToRecover() {
+    @Test fun missingComposerGetsTwoSettlingChecksThenWaitsForARealEvent() {
         cycle.event(window, Change.CONTENT, 0)
-        for (time in 400L..30_400L step 1500) {
+        for (time in listOf(400L, 1900L, 3400L)) {
             assertTrue(cycle.ready(time))
             cycle.recheck(time, missing = true)
-            assertFalse(cycle.ready(time + 1499))
         }
-        assertEquals(Action.FOCUS, act(31_900))
-        cycle.focused()
         assertNull(cycle.due)
+        cycle.event(window, Change.CONTENT, 40_000)
+        assertEquals(Action.FOCUS, act(40_400))
     }
 
-    @Test fun completeLadderBacksOffThenTriesAgainWithoutEvents() {
+    @Test fun rejectedLadderStopsIdleWorkAndResumesOnContent() {
         cycle.event(window, Change.WINDOW, 0)
         assertEquals(Action.FOCUS, act(400))
-        assertNull(act(799))
         assertEquals(Action.CLICK, act(800))
         assertEquals(Action.PARENT, act(1200))
         assertEquals(Action.TAP, act(1600))
-        for (time in 3100L..15100L step 1500) {
-            assertTrue(cycle.ready(time))
-            assertNull(act(time))
-        }
-        assertEquals(Action.FOCUS, act(16600))
+        for (time in listOf(3100L, 4600L, 6100L)) assertNull(act(time))
+        assertNull(cycle.due)
+        cycle.event(window, Change.CONTENT, 17_000)
+        assertEquals(Action.FOCUS, act(17_400))
     }
 
     @Test fun unsafeFallbacksAreSkipped() {
@@ -111,6 +108,7 @@ class FocusCycleTest {
         cycle.afterScroll(window, 500)
         cycle.event(window, Change.CONTENT, 750)
         assertEquals(Action.FOCUS, act(950))
+        assertNull(cycle.due)
         cycle.event(window, Change.CONTENT, 1200)
         assertNull(act(1700))
         cycle.event(window, Change.CONTENT, 3000)

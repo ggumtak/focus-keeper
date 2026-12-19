@@ -117,6 +117,7 @@ class WindowPolicyTest {
         assertEquals(allowed, resolve(listOf(main.copy(pkg = null))))
         assertEquals(allowed, resolve(listOf(main), active = null))
         assertEquals(WindowDecision.Unavailable, resolve(emptyList(), active = null))
+        assertEquals(WindowDecision.Unavailable, resolve(listOf(main.copy(active = false, focused = false)), active = null))
         assertEquals(WindowDecision.Unavailable, resolve(emptyList(), active = WindowKey("other", 8)))
     }
 

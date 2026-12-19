@@ -6,6 +6,8 @@ import android.content.SharedPreferences
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -89,17 +91,20 @@ private fun ToggleRow(
 }
 
 @Composable
-private fun PreferenceToggle(label: String, setting: String) {
+private fun PreferenceToggle(label: String, setting: String, changed: (Boolean) -> Unit = {}) {
     val prefs = LocalContext.current.settings
     var checked by remember(setting) { mutableStateOf(prefs.getBoolean(setting, true)) }
     ToggleRow(label, checked) { value ->
         checked = value
+        changed(value)
         prefs.edit { putBoolean(setting, value) }
     }
 }
 
 @Composable
-private fun ServiceStatus(enabled: Boolean, keyboard: KeyboardStatus) {
+private fun ServiceStatus(
+    enabled: Boolean, keyboard: KeyboardStatus, master: Boolean, keyboardOnly: Boolean, count: Int?,
+) {
     val context = LocalContext.current
     Surface(
         color = MaterialTheme.colorScheme.primaryContainer,
@@ -113,23 +118,23 @@ private fun ServiceStatus(enabled: Boolean, keyboard: KeyboardStatus) {
                 "키보드 " + (if (keyboard.detected) "감지됨" else "미감지") + " · " + keyboard.reason,
                 style = MaterialTheme.typography.bodyMedium,
             )
-            if (enabled) {
-                val delivery = Diagnostics.delivery
-                val message = when {
-                    !delivery.needsRestart -> "선택한 앱에서 입력란의 포커스를 복원할 수 있어요."
-                    !delivery.capable || !delivery.applied ->
-                        "단축키 필터가 적용되지 않았어요. 접근성에서 포커스 키퍼를 껐다 켜 주세요."
-                    else -> "아직 키 입력이 없어요. 단축키를 눌러도 작동하지 않으면 접근성에서 포커스 키퍼를 껐다 켜 주세요."
-                }
-                Text(message, minLines = 3)
-                Button(onClick = {
-                    context.open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), "접근성 설정을 열 수 없어요.")
-                }) { Text("접근성 설정 열기") }
-            } else {
-                Text("접근성 설정에서 포커스 키퍼를 선택하고 사용을 허용해 주세요.")
-                Button(onClick = {
-                    context.open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), "접근성 설정을 열 수 없어요.")
-                }) { Text("접근성 설정 열기") }
+            val limits = Diagnostics.limits
+            Text(
+                ServicePolicy.status(enabled, Diagnostics.connected, master, count, keyboardOnly,
+                    keyboard.detected, Diagnostics.accessIssue, Diagnostics.delivery, limits),
+                minLines = 3,
+            )
+            Button(onClick = {
+                context.open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), "접근성 설정을 열 수 없어요.")
+            }) { Text("접근성 설정 열기") }
+            if (limits.restricted) {
+                Text("백그라운드 사용이 제한돼 있어요. 연결이 자주 끊기면 앱 설정에서 배터리 제한을 확인해 주세요.")
+                TextButton(onClick = {
+                    val uri = android.net.Uri.parse("package:${context.packageName}")
+                    context.open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri), "앱 설정을 열 수 없어요.")
+                }) { Text("앱 설정 열기") }
+            }
+            if (!enabled) {
                 Text(
                     "APK로 설치해 설정이 막힌 경우, 설정 → 앱 → 포커스 키퍼 → ⋮ → 제한된 설정 허용을 선택해 주세요.",
                     style = MaterialTheme.typography.bodySmall,
@@ -139,14 +144,35 @@ private fun ServiceStatus(enabled: Boolean, keyboard: KeyboardStatus) {
     }
 }
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun ShortcutPanel() {
     val prefs = LocalContext.current.settings
     var ctrl by remember { mutableStateOf(prefs.getBoolean(USE_CTRL, false)) }
     val modifier = if (ctrl) "Ctrl" else "Alt"
+    var help by remember { mutableStateOf(false) }
+    if (help) {
+        androidx.compose.material3.ModalBottomSheet(onDismissRequest = { help = false }) {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Heading("키보드 단축키")
+                Text("선택한 앱에서 사용해요. 방향키를 길게 누르면 계속 이동해요.")
+                Text("$modifier + ↑ / ↓  ·  화면의 약 1/3 이동")
+                Text("$modifier + Shift + ↑ / ↓  ·  한 페이지 이동")
+                Text("Page Up / Page Down  ·  한 페이지 이동")
+                Text("Ctrl + Enter  ·  입력한 메시지 한 번 전송 (숫자 키패드 Enter도 가능)")
+                TextButton(onClick = { help = false }) { Text("닫기") }
+            }
+        }
+    }
     Surface(shape = RoundedCornerShape(20.dp)) {
         Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
-            Heading("단축키", Modifier.padding(horizontal = 18.dp))
+            Row(Modifier.padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                Heading("단축키", Modifier.weight(1f))
+                TextButton(onClick = { help = true }) { Text("사용법") }
+            }
             PreferenceToggle("키보드로 스크롤", SCROLL)
             Row(
                 Modifier.padding(horizontal = 18.dp),
@@ -239,6 +265,8 @@ internal fun SettingsScreen(
     onSearch: (String) -> Unit,
 ) {
     val prefs = LocalContext.current.settings
+    var master by remember(prefs) { mutableStateOf(prefs.getBoolean(MASTER, true)) }
+    var only by remember(prefs) { mutableStateOf(prefs.getBoolean(KEYBOARD, true)) }
     val choices = remember(apps, prefs) { AppChoices(apps.orEmpty(), prefs) }
     val filtered = remember(choices, search) { choices.visible(search) }
     LazyColumn(
@@ -247,14 +275,14 @@ internal fun SettingsScreen(
     ) {
         item(key = ":status") {
             UpdateBanner(updater, allowUpdates)
-            ServiceStatus(enabled, keyboard)
+            ServiceStatus(enabled, keyboard, master, only, if (apps == null) null else choices.count)
         }
         item(key = ":controls") {
             Surface(shape = RoundedCornerShape(20.dp)) {
                 Column {
-                    PreferenceToggle("포커스 키퍼 사용", MASTER)
+                    PreferenceToggle("포커스 키퍼 사용", MASTER) { master = it }
                     HorizontalDivider(Modifier.padding(horizontal = 18.dp))
-                    PreferenceToggle("블루투스/외부 키보드가 연결돼 있을 때만", KEYBOARD)
+                    PreferenceToggle("블루투스/외부 키보드가 연결돼 있을 때만", KEYBOARD) { only = it }
                 }
             }
         }
