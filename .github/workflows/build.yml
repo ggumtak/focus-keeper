@@ -94,8 +94,21 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk dist/focus-keeper.apk
           cd dist
           certs="$("$tools/apksigner" verify --verbose --print-certs focus-keeper.apk)"
-          actual="$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ { print tolower($NF) }' <<< "$certs")"
-          [[ "$actual" == "$expected" ]] || { echo 'Unexpected APK signer'; exit 1; }
+          # Signer labels vary by Build Tools version and SDK range. Only one
+          # distinct certificate digest is allowed, even across repeated entries.
+          actual="$(awk '{
+            line = tolower($0)
+            if (sub(/^.*certificate[[:space:]]+sha-256[[:space:]]+digest/, "", line)) {
+              gsub(/[[:space:]:]/, "", line)
+              if (length(line) == 64 && line ~ /^[0-9a-f]+$/) print line
+              else print "<malformed digest>"
+            }
+          }' <<< "$certs" | sort -u)"
+          if [[ -z "$actual" || "$actual" != "$expected" ]]; then
+            printf 'Unexpected APK signer\nExpected certificate SHA-256: %s\nActual certificate SHA-256 digest(s):\n%s\n' \
+              "$expected" "${actual:-<none found>}" >&2
+            exit 1
+          fi
 
           name="${GITHUB_REF_NAME#v}"
           IFS=. read -r major minor patch <<< "$name"
