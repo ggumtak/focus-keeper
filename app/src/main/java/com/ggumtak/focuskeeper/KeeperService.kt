@@ -55,6 +55,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     @Volatile private var attached = false
     @Volatile private var touchOnly = true
     private var lastTyped = 0L
+    @Volatile private var typedAt = 0L
+    private var sent = false
     private var connected = false
     private val shortcuts = ShortcutTracker()
     private val ctrlKeys = CtrlTracker()
@@ -87,7 +89,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var layerRest = 0L
     private var followUntil = 0L
     // The keyboard app was hidden when it was told to stay down, so it may come back once.
-    @Volatile private var mayReturn = false
+    private var mayReturn = false
     private var messageBox: Pair<WindowKey, Field>? = null
     private val cycle = FocusCycle()
     private var retryMissing = true
@@ -393,8 +395,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     /** Typing with no box focused is the clearest sign of a missed change. */
     private fun typed() {
-        if (mayReturn) worker.post { protect("화면 키보드") { settleReturn(tries = 6) } }
         val time = now()
+        typedAt = time
         if (time - lastTyped < 2_000) return
         lastTyped = time
         worker.post {
@@ -425,6 +427,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (!attached || misses >= 2 || owner != null && owner !in packages)
                 return@protect releaseKeyboard()
             closeIfDone()
+            if (sent) lowerSent()
             settleReturn()
             if (gate.state == KeyboardGate.State.HELD && keyboardShownByAndroid() != false) return@protect releaseKeyboard()
             if (front == null) removeLayer() else {
@@ -484,6 +487,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             !softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)) return false
         updatePrefs.edit().putBoolean(RAISED, true).apply()
         mayReturn = false
+        sent = false
         lostAt = 0L
         gate.open(now())
         watch()
@@ -493,11 +497,22 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private fun lowerKeyboard() {
         if (gate.state != KeyboardGate.State.OPEN) return
         gate.hold()
+        sent = false
         mayReturn = !showing()
         if (softKeyboardController.showMode == SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         updatePrefs.edit().remove(RAISED).apply()
+        if (mayReturn) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
         follow()
+    }
+
+    /** Changing the mode restarts the keyboard app, which garbles a syllable being typed. */
+    private fun typing() = now() - typedAt < 1_500L
+
+    /** The message was sent, unless the next one is already being typed. */
+    private fun lowerSent() {
+        sent = gate.state == KeyboardGate.State.OPEN && typing()
+        if (!sent) lowerKeyboard()
     }
 
     /** Android undoes a raise by itself, except when the phone restarts during one. */
@@ -508,23 +523,33 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (softKeyboardController.setShowMode(SHOW_MODE_AUTO)) updatePrefs.edit().remove(RAISED).apply()
     }
 
-    /** Gboard closed by the user opens fully at the next physical key. Repeating the change while
-     * it is visible makes it stay down. Only once, as the user may also open it from its own bar. */
-    private fun settleReturn(tries: Int = 0) {
-        if (!mayReturn || gate.state != KeyboardGate.State.HELD) return
-        if (showing()) {
-            mayReturn = false
-            softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
-            softKeyboardController.setShowMode(SHOW_MODE_AUTO)
-            follow()
-        } else if (tries > 0) {
-            worker.postDelayed({ protect("화면 키보드") { settleReturn(tries - 1) } }, 150L)
+    /** Gboard closed by the user opens fully at the next physical key. Ask for it now, so that it
+     * settles into its small form before any typing. */
+    private fun returnNow() {
+        if (!mayReturn || gate.state != KeyboardGate.State.HELD || typing()) return
+        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+        try {
+            if (messageBox?.first?.owns(node) != true || !node.inputCandidate()) return
+            val field = node.field()
+            if (field.strong && !field.search && !field.password) node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } finally {
+            node.release()
         }
+    }
+
+    /** Repeating the change while Gboard is fully open makes it stay down. Only once, as the user
+     * may also open it from its own bar. */
+    private fun settleReturn() {
+        if (!mayReturn || gate.state != KeyboardGate.State.HELD || typing() || !showing()) return
+        mayReturn = false
+        softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
+        softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+        follow()
     }
 
     /** The keyboard raised by a touch was closed, by the user or by the app. */
     private fun closeIfDone() {
-        if (gate.state == KeyboardGate.State.OPEN && gate.closed(now(), showing())) lowerKeyboard()
+        if (gate.state == KeyboardGate.State.OPEN && !typing() && gate.closed(now(), showing())) lowerKeyboard()
     }
 
     private fun releaseKeyboard() {
@@ -648,6 +673,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     )
 
     private fun queueShortcut(key: WindowKey, shortcut: Shortcut, ticket: ShortcutHistory.Entry?) {
+        if (shortcut == Shortcut.SEND) typedAt = 0L // Ctrl+Enter ends the word.
         val command = Command(key, shortcut, ticket, session.get(), inputRevision.get(), revision.get(),
             now() + if (shortcut == Shortcut.SEND) 2_000L else 550L)
         worker.post { protect("단축키") { execute(command) } }
@@ -717,7 +743,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             Errors.record("shortcut", error)
         } finally {
             // Sent from the physical keyboard, so the on-screen one is no longer needed.
-            if (prior != null && pendingSend == null) protect("화면 키보드") { lowerKeyboard() }
+            if (prior != null && pendingSend == null) protect("화면 키보드") { lowerSent() }
         }
     }
 
