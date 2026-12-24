@@ -281,7 +281,7 @@ class MainActivity : ComponentActivity() {
                     if (info) {
                         val selected = settings.selected(apps?.any { it.defaultSelected } == true)
                         InfoScreen(lifecycle, keyboard, apps?.count { it.id in selected } ?: selected.size, updater, ::allowUpdates)
-                    } else SettingsScreen(enabled || Diagnostics.connected, keyboard, apps, listState, search, updater, ::allowUpdates) { search = it }
+                    } else SettingsScreen(enabled || Diagnostics.connected, keyboard, apps, listState, search, updater, ::allowUpdates, refreshId) { search = it }
                 }
             }
         }

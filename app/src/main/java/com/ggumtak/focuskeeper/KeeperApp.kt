@@ -13,7 +13,7 @@ internal const val APPS = "apps"
 internal const val SCROLL = "scroll"
 internal const val SEND = "send"
 internal const val USE_CTRL = "scroll_ctrl"
-internal const val HIDE_KEYBOARD = "hide_keyboard"
+internal const val TOUCH_KEYBOARD = "touch_keyboard"
 
 internal enum class SendIssue(val reason: String) {
     INPUT("입력란을 확인할 수 없음"),

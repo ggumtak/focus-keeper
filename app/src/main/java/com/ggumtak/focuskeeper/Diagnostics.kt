@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.hardware.input.InputManager
 import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.InputDevice
 import android.view.KeyEvent
 import androidx.compose.runtime.getValue
@@ -13,6 +14,12 @@ import androidx.compose.runtime.setValue
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+
+/** Android's own choice to show the on-screen keyboard beside a physical one. Null if unreadable.
+ * KeeperService turns it on for as long as a touch keeps the keyboard up. */
+internal fun Context.keyboardShownByAndroid(): Boolean? =
+    runCatching { Settings.Secure.getInt(contentResolver, "show_ime_with_hard_keyboard", 0) != 0 }.getOrNull()
+        .also { Diagnostics.androidShows = it }
 
 // The queried codes are a fixed device-capability probe, never keys typed by the user.
 internal fun Context.detectKeyboard(): KeyboardStatus {
@@ -96,7 +103,7 @@ internal object Diagnostics {
     @Volatile private var lastBlock: Note? = null
     @Volatile private var search: Note? = null
     @Volatile private var scan: Note? = null
-    @Volatile var keyboardHidden = false
+    @Volatile var androidShows: Boolean? = null
     @Volatile var watchingTouch = false
     @Volatile private var touch: Note? = null
     @Volatile var reconnect: String? = null
@@ -152,7 +159,7 @@ internal object Diagnostics {
             lastInApp?.takeIf { it != check && it != result }?.let { "앱에서 확인  " + display(it) },
             scan?.let { "입력란 탐색  " + display(it) },
             search?.let { "입력란 확인  " + display(it) },
-            "화면 키보드 숨김 ${yes(keyboardHidden)} · 입력란 터치 감지 중 ${yes(watchingTouch)}",
+            "안드로이드 화면 키보드 표시 ${when (androidShows) { true -> "켜짐"; false -> "꺼짐"; null -> "알 수 없음" }} · 입력란 터치 감지 중 ${yes(watchingTouch)}",
             touch?.let { "마지막 입력란 터치  " + display(it) },
             "마지막 포커스 동작  " + display(result),
             "최근 1분 시도  ${attempts.count(SystemClock.elapsedRealtime())}회",

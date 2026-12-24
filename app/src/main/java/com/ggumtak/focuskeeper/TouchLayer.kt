@@ -50,7 +50,7 @@ internal class KeyboardGate {
 
 /**
  * Android tells no service which finger touched what without also taking every touch on the
- * screen. This transparent window covers only the message box, only while the keyboard is held
+ * screen. This transparent window covers only the message box, only while the keyboard is
  * down, and hands each touch back to be repeated in the app. Use from one Looper thread.
  */
 internal class TouchLayer(private val service: AccessibilityService, private val touched: (BoxTouch) -> Unit) {
