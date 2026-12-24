@@ -29,6 +29,7 @@ internal class ChatActions(
     private val key: WindowKey,
     private val root: AccessibilityNodeInfo,
     private val current: () -> Boolean,
+    private val clearWay: () -> Unit,
     private val available: (BoxBounds?) -> Boolean,
 ) {
     private val metrics = service.resources.displayMetrics
@@ -344,8 +345,9 @@ internal class ChatActions(
                 return skip(SendIssue.CHANGED, search)
             val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
             val tap = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L)).build()
+                .addStroke(GestureDescription.StrokeDescription(path, GESTURE_WAIT, 60L)).build()
             if (!validWindow(point) || !sameSession()) return skip(SendIssue.CHANGED, search)
+            clearWay()
             if (!service.dispatchGesture(tap, null, null)) return skip(SendIssue.REJECTED, search)
             return SendResult("클릭 미확인 · 탭 확인 중", search, prior.copy(tapped = true))
         }

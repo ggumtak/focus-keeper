@@ -97,6 +97,8 @@ internal object Diagnostics {
     @Volatile private var search: Note? = null
     @Volatile private var scan: Note? = null
     @Volatile var keyboardHidden = false
+    @Volatile var watchingTouch = false
+    @Volatile private var touch: Note? = null
     @Volatile var reconnect: String? = null
     @Volatile private var event: Note? = null
     @Volatile private var check: Note? = null
@@ -116,6 +118,9 @@ internal object Diagnostics {
     }
 
     fun searched(detail: String) { search = Note(detail) }
+    fun touched(onBox: Boolean) {
+        touch = Note(if (onBox) "입력란 터치로 화면 키보드 허용" else "밀기 또는 입력란 없음으로 터치만 전달")
+    }
     fun scanned(detail: String) { scan = Note(detail) }
 
     fun acted(action: Action, success: Boolean) {
@@ -147,7 +152,8 @@ internal object Diagnostics {
             lastInApp?.takeIf { it != check && it != result }?.let { "앱에서 확인  " + display(it) },
             scan?.let { "입력란 탐색  " + display(it) },
             search?.let { "입력란 확인  " + display(it) },
-            "화면 키보드 숨김 ${yes(keyboardHidden)}",
+            "화면 키보드 숨김 ${yes(keyboardHidden)} · 입력란 터치 감지 중 ${yes(watchingTouch)}",
+            touch?.let { "마지막 입력란 터치  " + display(it) },
             "마지막 포커스 동작  " + display(result),
             "최근 1분 시도  ${attempts.count(SystemClock.elapsedRealtime())}회",
             lastBlock?.let { "최근 차단  " + if (compact) display(it).lineSequence().first() else display(it) },

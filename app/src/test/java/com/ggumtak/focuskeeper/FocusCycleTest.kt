@@ -185,4 +185,20 @@ class FocusCycleTest {
         assertFalse(InputSafety.safeTap(composer.copy(top = 1770, bottom = 1820), screen, 60))
         assertFalse(InputSafety.safeTap(screen, screen, 60))
     }
+
+    @Test fun aRaisedKeyboardStaysUntilItIsClosed() {
+        val gate = KeyboardGate()
+        assertFalse(gate.closed(0, showing = false))
+        gate.hold()
+        assertFalse(gate.closed(0, showing = false))
+        gate.open(1000)
+        assertTrue(gate.rising(1100))
+        assertFalse(gate.closed(1100, showing = false))
+        assertFalse(gate.closed(1500, showing = true))
+        assertFalse(gate.closed(60_000, showing = true))
+        assertTrue(gate.closed(60_100, showing = false))
+        gate.open(70_000)
+        assertFalse(gate.closed(71_900, showing = false))
+        assertTrue(gate.closed(72_000, showing = false))
+    }
 }

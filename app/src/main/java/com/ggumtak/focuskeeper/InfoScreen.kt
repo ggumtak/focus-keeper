@@ -85,7 +85,7 @@ internal fun InfoScreen(
                             asked = true
                             ask.launch(Manifest.permission.POST_NOTIFICATIONS)
                         } else context.open(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName), "알림 설정을 열 수 없어요.")
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName), "알림 설정 화면을 열 수 없어요.")
                     }, modifier = Modifier.padding(start = 18.dp, bottom = 8.dp)) { Text("알림 켜기") }
                 }
             }
@@ -122,6 +122,7 @@ internal fun InfoScreen(
             Heading("개인정보 보호")
             Text("선택한 앱에서 창과 입력란의 위치, 식별자, 포커스 상태를 확인해요. 단축키를 켜면 Android가 다른 앱의 키 입력도 서비스에 전달할 수 있어요. 선택한 앱에서 지정한 단축키만 처리하고 나머지 키는 그대로 통과시켜요. 일반 키의 종류나 입력한 글자는 기록하지 않아요. 마지막 키 수신 시각과 조합 키를 누른 상태의 Enter·위아래 화살표·Page Up/Down, 조합 키 상태, 앱 패키지명, 처리 결과를 진단용으로 메모리에만 보관해요. 선택한 앱별 최근 12건과 그 외 최근 1건을 보관하고, 전송 실패는 최근 4건을 따로 보여 줘요.")
             Text("입력란을 찾기 위해 각 입력 칸의 종류, ID 이름, 위치와 안내 문구로 검색창인지 확인하지만, 안내 문구와 입력한 내용은 기록하지 않아요.")
+            Text("화면 키보드를 올리기 위해 입력란을 터치한 시점과 위치만 사용하고, 터치 위치는 기록하지 않아요.")
             Text("일부 기기에서는 Google 앱이 Gemini 화면을 열어요. Gemini와 Google은 스위치 하나로 함께 켜지며 Google 검색 화면에서도 동작해요.")
             Text("전송할 때만 입력란이 비었는지 확인하고, 전송 버튼을 찾기 위해 입력란 근처의 버튼 이름과 설명을 읽어요. 전송·제출 표시가 없으면 입력란 오른쪽 또는 Gemini 입력 영역 오른쪽 아래의 버튼을 위치로 선택할 수 있어요. 클릭이 실패하고 내용이 남아 있을 때만 같은 버튼을 한 번 탭해요.")
             Text("진단에는 대상 앱, 시각, 키보드 상태, 동작 결과와 횟수, 입력란 후보와 선택한 입력란의 종류·ID 이름·위치를 잠시 보관해요. 차단 시 다른 앱을 포함한 창의 패키지명, 종류, 포커스·활성 상태와 차단 창의 층도 표시해요. 전송 실패 시에는 주변 버튼 최대 12개의 종류, 리소스 ID 이름, 위치, 활성 상태와 설명 유무도 표시해요. 설명 전체가 미리 정한 버튼 이름과 일치할 때만 최대 12자를 표시해요. 창 제목과 메시지 등 다른 화면 문구는 기록하지 않아요. 오류 기록은 시각, 오류 유형, 코드 위치, 전송을 건너뛴 이유만 기기에 저장해요.")

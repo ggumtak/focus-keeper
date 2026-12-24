@@ -294,8 +294,8 @@ internal fun SettingsScreen(
                     HorizontalDivider(Modifier.padding(horizontal = 18.dp))
                     PreferenceToggle("블루투스/외부 키보드가 연결돼 있을 때만", KEYBOARD) { only = it }
                     HorizontalDivider(Modifier.padding(horizontal = 18.dp))
-                    PreferenceToggle("화면 키보드 숨기기", HIDE_KEYBOARD)
-                    ToggleHelp("외부 키보드가 연결돼 있을 때 선택한 앱에서만 숨기고, 연결이 끊기면 다시 나와요. 한자나 일본어 후보를 고를 때처럼 화면 키보드가 필요하면 꺼 주세요.")
+                    PreferenceToggle("입력란을 터치할 때만 화면 키보드 열기", HIDE_KEYBOARD)
+                    ToggleHelp("외부 키보드가 연결된 동안 선택한 앱에서만 적용되고, 스크롤하거나 메시지를 보낼 때, 답장이 와도 화면 키보드가 올라오지 않아요. 외부 키보드 연결이 끊기면 다시 평소처럼 작동해요.")
                 }
             }
         }

@@ -94,7 +94,7 @@ class InputScanTest {
         val secret = Node(box(1800, 1900), "android.widget.EditText", edit = true, password = true)
         assertNull(scan(window(secret)).choose(PlainTree.field(secret)))
         // A remembered message box never turns into a search box in the same place.
-        assertNull(scan(window(search)).choose(PlainTree.field(edit(70, 170))))
+        assertNull(scan(window(search)).choose(PlainTree.field(edit(60, 160))))
     }
 
     @Test fun hintsMarkOnlyRealSearchBoxes() {

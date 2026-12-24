@@ -68,7 +68,7 @@ internal object FocusPolicy {
             it.editable && it.visible && it.enabled && !it.password && it.width > 0 && it.bottom > it.top
         }
         if (previous != null) {
-            candidates.firstOrNull { it.matches(previous) }?.let { return FocusChoice(it, "기억한 위치") }
+            candidates.firstOrNull { it.matches(previous) && (previous.search || !it.search) }?.let { return FocusChoice(it, "기억한 위치") }
             previous.viewId?.let { id ->
                 candidates.singleOrNull { it.viewId == id }?.let { return FocusChoice(it, "기억한 ID") }
             }

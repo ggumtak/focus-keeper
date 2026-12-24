@@ -119,7 +119,9 @@ internal fun AccessibilityService.resolveWindow(
     observed: ((String?, Boolean) -> Unit)? = null,
     onBlocked: ((String) -> Unit)? = null,
 ): Foreground? {
-    val list = windows.orEmpty()
+    val (own, list) = windows.orEmpty().partition {
+        it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && it.title?.toString() == TOUCH_LAYER
+    }
     val roots = mutableMapOf<Int, AccessibilityNodeInfo?>()
     var retained: AccessibilityNodeInfo? = null
     try {
@@ -187,7 +189,7 @@ internal fun AccessibilityService.resolveWindow(
         }
     } finally {
         roots.values.forEach { if (it !== retained) it?.release() }
-        list.forEach {
+        (own + list).forEach {
             try { it.recycle() } catch (error: IllegalStateException) {
                 Diagnostics.failure("창 해제", error)
             }
