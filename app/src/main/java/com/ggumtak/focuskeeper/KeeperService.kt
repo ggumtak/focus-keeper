@@ -504,6 +504,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         updatePrefs.edit().remove(RAISED).apply()
         if (mayReturn) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
         follow()
+        worker.postDelayed(::wakeForeground, 700L) // The page changes size, which may drop the focus.
     }
 
     /** Changing the mode restarts the keyboard app, which garbles a syllable being typed. */
