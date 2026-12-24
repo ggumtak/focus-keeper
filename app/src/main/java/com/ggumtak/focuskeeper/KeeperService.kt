@@ -545,10 +545,14 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     }
 
     private fun aim(key: WindowKey, field: Field) {
-        if (!field.search && !field.password && field.strong) messageBox = key to field
+        if (field.search || field.password || !field.strong) return
+        // Still moving, so look again soon.
+        if (gate.state == KeyboardGate.State.HELD && messageBox?.second?.matches(field) == false) watch(SETTLE)
+        messageBox = key to field
     }
 
-    /** The message box at this point of the screen, if it is really there now. */
+    /** True if the message box is at this point now. A web page may leave it out for a moment while
+     * it updates, and then the last known place counts, but there is no node to use. */
     private fun boxAt(key: WindowKey, x: Float, y: Float, use: (AccessibilityNodeInfo, Field) -> Unit): Boolean {
         val front = resolveWindow(packages, key) ?: return false
         val end = now() + 500
@@ -567,7 +571,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     }
                 }
                 scan.run()
-                val field = scan.fields.lastOrNull(::hit) ?: return false
+                val field = scan.fields.lastOrNull(::hit)
+                    ?: return !scan.complete && messageBox?.let { it.first == key && hit(it.second) } == true
                 use(scan.node(field), field)
                 return true
             } finally {
