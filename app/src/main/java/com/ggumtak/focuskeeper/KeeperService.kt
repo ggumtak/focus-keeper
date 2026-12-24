@@ -33,6 +33,7 @@ private const val EVENTS = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
 /** Time for Android to drop the touch layer before a gesture reaches the same place. */
 internal const val GESTURE_WAIT = 60L
 private const val RAISED = "raised"
+private const val SETTLE = 400L
 
 class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val thread = HandlerThread("Keeper")
@@ -423,13 +424,26 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             closeIfDone()
             settleReturn()
             if (gate.state == KeyboardGate.State.HELD && keyboardShownByAndroid() != false) return@protect releaseKeyboard()
-            if (front == null) removeLayer() else placeLayer(front.key)
+            if (front == null) removeLayer() else {
+                refreshBox(front.key)
+                placeLayer(front.key)
+            }
         }
     }
 
-    private fun watch() {
+    private fun watch(delay: Long = 1_000L) {
         worker.removeCallbacks(watchKeyboard)
-        worker.postDelayed(watchKeyboard, 1_000L)
+        worker.postDelayed(watchKeyboard, delay)
+    }
+
+    /** The keyboard moves the box without telling this service, so follow the focused box. */
+    private fun refreshBox(key: WindowKey) {
+        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+        try {
+            if (key.owns(node) && node.refresh() && node.inputCandidate()) aim(key, node.field())
+        } finally {
+            node.release()
+        }
     }
 
     /**
@@ -474,6 +488,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (softKeyboardController.showMode == SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         updatePrefs.edit().remove(RAISED).apply()
+        watch(SETTLE) // The box is about to move back down.
     }
 
     /** Android undoes a raise by itself, except when the phone restarts during one. */
@@ -492,6 +507,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             mayReturn = false
             softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+            watch(SETTLE)
         } else if (tries > 0) {
             worker.postDelayed({ protect("화면 키보드") { settleReturn(tries - 1) } }, 150L)
         }
@@ -503,10 +519,10 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     }
 
     private fun releaseKeyboard() {
-        worker.removeCallbacks(watchKeyboard)
-        removeLayer()
         protect("화면 키보드") { lowerKeyboard() }
         gate.free()
+        worker.removeCallbacks(watchKeyboard)
+        removeLayer()
     }
 
     private fun placeLayer(key: WindowKey) = protect("터치 감지") {
@@ -660,7 +676,6 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                         worker.postDelayed({ protect("전송 확인") { execute(followup, next) } }, 500L)
                     }
                     if (prior == null && next == null) return
-                    if (next == null && !result.failed) lowerKeyboard()
                     cycle.reset(key)
                     cycle.event(key, Change.CONTENT, now())
                 } else {
@@ -678,6 +693,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             report("단축키 동작 오류")
             Diagnostics.failure("단축키", error)
             Errors.record("shortcut", error)
+        } finally {
+            // Sent from the physical keyboard, so the on-screen one is no longer needed.
+            if (prior != null && pendingSend == null) protect("화면 키보드") { lowerKeyboard() }
         }
     }
 
