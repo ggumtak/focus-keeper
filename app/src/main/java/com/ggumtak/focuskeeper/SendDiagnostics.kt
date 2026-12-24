@@ -30,14 +30,20 @@ internal object SendDiagnostics {
         return if (words.any { it.equals(trimmed, ignoreCase = true) }) trimmed.take(12) else "설명 있음"
     }
 
+    // Web pages and Compose may report any string as an ID. Show only resource names.
+    fun idName(resource: String?): String = when {
+        resource == null -> "-"
+        ":id/" in resource -> resource.substringAfter(":id/").takeIf(identifier::matches) ?: "-"
+        else -> "웹·태그"
+    }
+
     fun control(
         className: CharSequence?, resource: String?, spoken: CharSequence?,
         box: BoxBounds, enabled: Boolean,
     ): String {
         val type = className?.toString()?.substringAfterLast('.')?.takeIf(identifier::matches) ?: "?"
-        val id = resource?.substringAfter(":id/", "")?.takeIf(identifier::matches) ?: "-"
         val bounds = "[${box.left},${box.top}][${box.right},${box.bottom}]"
-        return "$type #$id ${description(spoken)} $bounds enabled=${if (enabled) 1 else 0}"
+        return "$type #${idName(resource)} ${description(spoken)} $bounds enabled=${if (enabled) 1 else 0}"
     }
 
     fun nearby(lines: Sequence<String>): String {

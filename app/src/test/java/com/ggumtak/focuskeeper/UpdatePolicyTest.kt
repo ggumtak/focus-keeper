@@ -133,4 +133,20 @@ class UpdatePolicyTest {
         assertEquals(cancelled, cancelled.finished(42, null))
         assertEquals(offered.start(), cancelled.start())
     }
+
+    @Test fun aDownloadedUpdateIsVerifiedAgainInsteadOfDownloaded() {
+        val ready = UpdateState(Phase.QUIET).checked(release, ready = true)
+        assertTrue(ready.ready)
+        assertEquals(UpdateState(Phase.VERIFYING, release), ready.start())
+        assertTrue(ready.copy(phase = Phase.QUIET).failed(UpdateProblem.NETWORK).ready)
+        assertEquals(Phase.DOWNLOADING, ready.start().failed(UpdateProblem.INVALID).start().phase)
+        assertFalse(ready.copy(phase = Phase.CHECKING).checked(release.copy(tag = "v1.3.0")).ready)
+    }
+
+    @Test fun onlyAServiceThatWasOnIsReportedAfterAnUpdate() {
+        assertEquals(Reconnect.AUTOMATIC, Reconnect.of(connected = true, listed = true, wasOn = false))
+        assertTrue(Reconnect.of(connected = false, listed = true, wasOn = false).broken)
+        assertTrue(Reconnect.of(connected = false, listed = false, wasOn = true).broken)
+        assertFalse(Reconnect.of(connected = false, listed = false, wasOn = false).broken)
+    }
 }

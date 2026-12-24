@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 
@@ -46,11 +47,17 @@ internal class ChatActions(
     private val buttons = mutableListOf<Control>()
     private var foreignFocus = false
     private var complete = true
+    private var screenComplete = false
+    private var scanEnd = 0L
     private var composer: BoxBounds? = null
     private val frames = mutableListOf<BoxBounds>()
     private val containers = mutableMapOf<Field, BoxBounds?>()
+    private class Later(val node: AccessibilityNodeInfo, val button: Control?, val depth: Int, val frames: List<BoxBounds>)
+    private val lists = ArrayDeque<Later>()
+    private val hidden = ArrayDeque<Later>()
 
     fun scan(sending: Boolean): Boolean {
+        scanEnd = SystemClock.uptimeMillis() + if (sending) 1_200 else 350
         if (sending) {
             val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             try {
@@ -61,11 +68,22 @@ internal class ChatActions(
             }
         }
         visit(root, sending, null, 0)
+        // Like InputScan: a long chat must not use up the limit before the message box.
+        while (current()) {
+            val part = lists.removeFirstOrNull() ?: run {
+                if (!screenComplete) screenComplete = complete
+                hidden.removeFirstOrNull()
+            } ?: break
+            frames.clear()
+            frames.addAll(part.frames)
+            visitChildren(part.node, sending, part.button, part.depth)
+        }
+        frames.clear()
         return current()
     }
 
     private fun visit(node: AccessibilityNodeInfo, sending: Boolean, ancestor: Control?, depth: Int) {
-        if (depth > 60 || !current()) {
+        if (depth > 120 || !current()) {
             complete = false
             ancestor?.incomplete = true
             return
@@ -100,10 +118,22 @@ internal class ChatActions(
             ancestor?.nested = true
             button = null
         }
+        val later = when {
+            depth == 0 -> null
+            !node.isVisibleToUser -> hidden
+            node.isScrollable && !editor -> lists
+            else -> null
+        }
+        if (later != null) later.addLast(Later(node, button, depth, frames.toList()))
+        else visitChildren(node, sending, button, depth)
+    }
+
+    private fun visitChildren(node: AccessibilityNodeInfo, sending: Boolean, button: Control?, depth: Int) {
+        val bounds = if (sending) node.box() else null
         // Visit the bottom bar first. A recycled message elsewhere in a long chat
         // must not discard an explicit send button in an intact composer.
         for (step in 0 until node.childCount) {
-            if (children.size >= 600 || !current()) {
+            if (children.size >= 1500 || SystemClock.uptimeMillis() > scanEnd || !current()) {
                 complete = false
                 button?.incomplete = true
                 return
@@ -139,7 +169,7 @@ internal class ChatActions(
 
     fun scroll(command: Shortcut, previous: Field?): Boolean {
         val fields = inputs.map { it.field() }
-        val input = focusedField() ?: FocusPolicy.pick(fields, previous, screen.width)
+        val input = focusedField() ?: FocusPolicy.pick(fields, previous, screen.width, screen.height)
         val targets = controls.map { ScrollTarget(it.box(), it.isScrollable, it.isVisibleToUser, it.isEnabled) }
         val index = ScrollPolicy.pick(targets, screen, input?.bounds) ?: return false
         val node = controls[index]
@@ -147,7 +177,7 @@ internal class ChatActions(
         val page = command == Shortcut.PAGE_DOWN || command == Shortcut.PAGE_UP
         val expected = targets[index].box
         fun fresh(gesture: Boolean) = node.refresh() && node.usable() && node.isScrollable &&
-            ScrollPolicy.validTarget(expected, node.box(), complete, gesture) && current()
+            ScrollPolicy.validTarget(expected, node.box(), screenComplete, gesture) && current()
         if (!validWindow() || !fresh(gesture = !page)) return false
         if (page) {
             val directional = if (down) AccessibilityAction.ACTION_SCROLL_DOWN else AccessibilityAction.ACTION_SCROLL_UP
@@ -160,7 +190,7 @@ internal class ChatActions(
             if (action != null && node.performAction(action.id)) return true
         }
 
-        if (!complete) return false
+        if (!screenComplete) return false
         val excluded = mutableListOf<BoxBounds>()
         for (field in avoid) {
             if (!field.refresh()) return false

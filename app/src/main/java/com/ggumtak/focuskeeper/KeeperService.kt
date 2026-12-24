@@ -23,6 +23,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.content.ContextCompat
 import java.util.concurrent.atomic.AtomicLong
 
+private const val EVENTS = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or AccessibilityEvent.TYPE_VIEW_FOCUSED or
+    AccessibilityEvent.TYPE_VIEW_SCROLLED
+
 class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val thread = HandlerThread("Keeper")
     private lateinit var worker: Handler
@@ -40,6 +44,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     @Volatile private var packages = emptySet<String>()
     @Volatile private var keyboardOnly = true
     @Volatile private var attached = false
+    @Volatile private var hideOption = true
+    private var lastTyped = 0L
     private var connected = false
     private val shortcuts = ShortcutTracker()
     private val ctrlKeys = CtrlTracker()
@@ -50,7 +56,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val screen = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = protect("화면 상태") {
             if (!connected) return@protect
-            if (intent.action == Intent.ACTION_SCREEN_OFF) {
+            if (intent.action != Intent.ACTION_SCREEN_ON && intent.action != Intent.ACTION_USER_PRESENT) {
                 cancelPending()
             } else {
                 wakeForeground()
@@ -63,6 +69,10 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var scheduledRevision = 0L
     private var pendingVerification: Pair<WindowKey, Action>? = null
     private val memory = linkedMapOf<WindowKey, Field>()
+    // A restarted app gets a new window ID. Never holds search or password boxes.
+    private val appMemory = mutableMapOf<String, Field>()
+    private var earlierShowMode: Int? = null
+    private var misses = 0
     private val cycle = FocusCycle()
     private var retryMissing = true
     private val runCheck = Runnable {
@@ -92,6 +102,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         ContextCompat.registerReceiver(this, screen, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SHUTDOWN)
             addAction(Intent.ACTION_USER_PRESENT)
         }, ContextCompat.RECEIVER_NOT_EXPORTED)
         receiverRegistered = true
@@ -107,9 +118,11 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         Diagnostics.connected = true
         if (!connected) {
             connected = true
+            protect("연결 기록") { serviceChanged(on = true) }
             protect("설정 감지") { settings.registerOnSharedPreferenceChangeListener(listener) }
             protect("키보드 감지") { input.registerInputDeviceListener(this, mainHandler) }
         }
+        worker.post { protect("화면 키보드") { clearStaleShowMode() } }
         configure()
     }
 
@@ -152,14 +165,13 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 send = settings.getBoolean(SEND, true),
                 ctrl = settings.getBoolean(USE_CTRL, false),
             )
+            val hide = settings.getBoolean(HIDE_KEYBOARD, true)
             if (version != configVersion.get()) return
             val info = requireNotNull(serviceInfo)
             // Null or an empty package filter means "all" on Android.
             val subscriptions = AppAliases.expand(enabled)
             info.packageNames = subscriptions.ifEmpty { setOf(packageName) }.toTypedArray()
-            info.eventTypes = if (enabled.isEmpty()) 0 else
-                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
-                    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or AccessibilityEvent.TYPE_VIEW_FOCUSED
+            info.eventTypes = if (enabled.isEmpty()) 0 else EVENTS
             val filter = AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
             val requested = shortcutsConfig.shouldFilter(enabled.isNotEmpty(), only, keyboard)
             fun applyInfo() {
@@ -199,6 +211,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     if (!connected || version != configVersion.get()) return@protect
                     keyboardOnly = only
                     attached = keyboard
+                    hideOption = hide
                     Diagnostics.serviceKeyboard = keyboard
                     options = shortcutsConfig
                     packages = enabled
@@ -302,7 +315,10 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         // touching the input revision, querying the window, or recording a key.
         if (shortcuts.finishHeldSend(device, key, down)) return true
         if (down && event.repeatCount == 0) inputRevision.incrementAndGet()
-        if (key == ShortcutKey.OTHER) return false
+        if (key == ShortcutKey.OTHER) {
+            if (down && event.repeatCount == 0 && event.isPrintingKey) typed()
+            return false
+        }
         val modifiers = ctrlKeys.modifiers(device, KeyEvent.normalizeMetaState(event.metaState))
         val repeat = event.repeatCount > 0
         var pkg: String? = null
@@ -359,6 +375,71 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         }
     }
 
+    /** Typing with no box focused is the clearest sign of a missed change. */
+    private fun typed() {
+        val time = now()
+        if (time - lastTyped < 2_000) return
+        lastTyped = time
+        worker.post {
+            guarded {
+                if (!power.isInteractive || keyguard.isKeyguardLocked) return@guarded
+                val front = resolveWindow(packages) ?: return@guarded
+                front.root.release()
+                cycle.typing()
+                accept(front.key, Change.KEY, time)
+            }
+        }
+    }
+
+    // The mode is global, so hold it only while a chosen app is in front. Events from other
+    // apps are filtered out by Android, so a light check notices when the user leaves.
+    private val watchKeyboard: Runnable = Runnable {
+        protect("화면 키보드") {
+            if (earlierShowMode == null) return@protect
+            var elsewhere = false
+            val front = resolveWindow(packages, locked = keyguard.isKeyguardLocked, observed = { pkg, _ ->
+                elsewhere = pkg != null && AppAliases.canonical(pkg) !in packages
+            })
+            front?.root?.release()
+            misses = if (front != null) 0 else misses + 1
+            if (elsewhere || misses >= 2 || !attached) restoreKeyboard() else watch()
+        }
+    }
+
+    private fun watch() {
+        worker.removeCallbacks(watchKeyboard)
+        worker.postDelayed(watchKeyboard, 1_000L)
+    }
+
+    /** Call only after checking that a chosen app is in front. */
+    private fun hideKeyboard() {
+        if (!hideOption || !attached || earlierShowMode != null) return
+        val controller = softKeyboardController
+        val mode = controller.showMode
+        if (mode == SHOW_MODE_HIDDEN || !controller.setShowMode(SHOW_MODE_HIDDEN)) return
+        earlierShowMode = mode
+        misses = 0
+        Diagnostics.keyboardHidden = true
+        watch()
+    }
+
+    private fun restoreKeyboard() {
+        worker.removeCallbacks(watchKeyboard)
+        val mode = earlierShowMode ?: return
+        earlierShowMode = null
+        Diagnostics.keyboardHidden = false
+        // Leave a mode chosen meanwhile by the user or another service alone. Android itself
+        // resets ours if this service disconnects or dies.
+        if (softKeyboardController.showMode == SHOW_MODE_HIDDEN) softKeyboardController.setShowMode(mode)
+    }
+
+    // A reboot while hidden leaves the saved setting behind while Android's own state starts
+    // at AUTO, and setting AUTO again would then be ignored.
+    private fun clearStaleShowMode() {
+        if (earlierShowMode != null || softKeyboardController.showMode != SHOW_MODE_AUTO) return
+        if (softKeyboardController.setShowMode(SHOW_MODE_HIDDEN)) softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+    }
+
     private fun stillForeground(key: WindowKey, path: BoxBounds? = null): Boolean {
         if (!available(key)) return false
         val front = resolveWindow(packages, key, path, onBlocked = Diagnostics::blocked) ?: return false
@@ -403,6 +484,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             }
             try {
                 if (front.key != key) return report("활성 창 변경")
+                hideKeyboard()
                 if (!actions.scan(sending) || !valid() || !available(key)) return report("화면 탐색 중 변경")
                 actions.focusedField()?.let { remember(key, it) }
                 if (sending) {
@@ -467,6 +549,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> Change.WINDOW
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> Change.CONTENT
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> Change.FOCUS
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> return scrolled(event, WindowKey(owner, event.windowId))
             else -> return
         }
         val key = WindowKey(owner, event.windowId)
@@ -478,6 +561,18 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (change == Change.WINDOW) session.incrementAndGet()
         val time = now()
         worker.post { guarded { accept(key, change, time) } }
+    }
+
+    private fun scrolled(event: AccessibilityEvent, key: WindowKey) {
+        // A long message also scrolls inside its own box.
+        if (event.className?.contains("EditText") == true || keyboardOnly && !attached) return
+        val time = now()
+        worker.post {
+            guarded {
+                cycle.moved(current?.takeIf { it.app == key.app } ?: key, time, raisesKeyboard = !attached)
+                schedule()
+            }
+        }
     }
 
     private fun accept(key: WindowKey, change: Change, time: Long) {
@@ -494,7 +589,14 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         retryMissing = true
         scheduledRevision = revision.get()
         cycle.event(hint, change, time)
-        if (change == Change.FOCUS) rememberFocused(key)
+        if (change == Change.FOCUS || change == Change.KEY) rememberFocused(key)
+        // Hide before the app raises the keyboard. Content events reach the same call in inspect().
+        if (change != Change.CONTENT && hideOption && attached && earlierShowMode == null) {
+            resolveWindow(packages, hint)?.let {
+                it.root.release()
+                hideKeyboard()
+            }
+        }
         schedule()
     }
 
@@ -504,6 +606,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         try {
             if (key.owns(node) && node.inputCandidate()) {
                 remember(key, node.field())
+                cycle.typing()
             }
         } finally {
             node.release()
@@ -514,6 +617,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         memory.remove(key)
         memory[key] = field
         if (memory.size > 8) memory.remove(memory.keys.first())
+        if (!field.search && !field.password) appMemory[key.app] = field
     }
 
     private fun available(key: WindowKey, focused: Boolean = false) = FocusPolicy.allowed(
@@ -570,7 +674,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         }
         val key = front.key
         val root = front.root
-        val scan = InputScan(key) { ticket == revision.get() }
+        val scanEnd = now() + 900
+        val scan = InputScan(AndroidTree(key), root) { ticket == revision.get() && now() < scanEnd }
         try {
             if (key != hint) {
                 current = key
@@ -579,21 +684,24 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 cycle.event(key, Change.WINDOW, now())
                 return
             }
+            hideKeyboard()
             if (!root.refresh()) return waitForInput("화면 갱신 중")
-            if (scan.checkFocus(root)) return foundFocus(key, scan.remembered)
+            if (scan.checkFocus()) return foundFocus(key, scan.remembered)
             if (!Diagnostics.attempts.available(SystemClock.elapsedRealtime())) return waitForInput("분당 시도 제한")
-            scan.visit(root)
+            scan.run()
             if (ticket != revision.get()) return cycle.pause()
             if (scan.textFocused) return foundFocus(key, scan.remembered)
             pendingVerification = null
 
-            val node = scan.best(memory[key], front.width)
-            scan.report(node)
-            if (node == null) return waitForInput(scan.missingReason(), true)
+            val previous = memory[key] ?: appMemory[key.app]
+            val choice = FocusPolicy.choose(scan.fields, previous, front.width, resources.displayMetrics.heightPixels)
+            Diagnostics.scanned(scan.report(key.app, previous, choice))
+            if (choice == null) return waitForInput(scan.missingReason(), true)
+            val node = scan.node(choice.field)
             val field = node.field()
             if (!node.stillInput(key, field)) return waitForInput("입력칸 변경 중", true)
             if (node.isFocused) return foundFocus(key, node.field())
-            if (scan.checkFocus(root)) return foundFocus(key, scan.remembered)
+            if (scan.checkFocus()) return foundFocus(key, scan.remembered)
             val parent = if (cycle.needsParent(field) && node.strongInput()) node.inputParent(key, field) else null
             try {
                 val metrics = resources.displayMetrics
@@ -625,7 +733,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 if (!latest.pathClear) return waitForInput("탭 위치 가려짐")
                 if (!node.stillInput(key, field)) return waitForInput("입력칸 변경 중", true)
                 if (node.isFocused) return foundFocus(key, node.field())
-                if (scan.checkFocus(root)) return foundFocus(key, scan.remembered)
+                if (scan.checkFocus()) return foundFocus(key, scan.remembered)
                 if (action == Action.CLICK && !node.strongInput() && !node.isFocusable) {
                     return waitForInput("입력칸 여부 불확실")
                 }
@@ -649,7 +757,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 // verifies asynchronous transitions before advancing the ladder.
                 if (node.refresh() && node.isFocused && node.inputCandidate()) {
                     foundFocus(key, node.field())
-                } else if (scan.checkFocus(root)) {
+                } else if (scan.checkFocus()) {
                     foundFocus(key, scan.remembered)
                 } else {
                     Diagnostics.acted(action, false)
@@ -658,7 +766,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 parent?.release()
             }
         } finally {
-            try { scan.release(root) } finally { root.release() }
+            try { scan.release() } finally { root.release() }
         }
     }
 
@@ -691,6 +799,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 pendingSend = null
                 pendingVerification = null
                 memory.clear()
+                restoreKeyboard()
                 cycle.reset()
             }
         }
@@ -740,6 +849,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     override fun onUnbind(intent: Intent): Boolean {
         protect("서비스 연결 해제") { disconnect() }
+        // Android calls this when the user turns the service off, not when an update kills it.
+        protect("연결 기록") { serviceChanged(on = false) }
         return try {
             super.onUnbind(intent)
         } catch (error: Exception) {

@@ -1,7 +1,12 @@
 <resources>
     <string name="app_name">포커스 키퍼</string>
     <string name="service_summary">선택한 앱에서 입력란의 포커스를 복원하고 키보드로 스크롤과 메시지 전송을 돕습니다.</string>
-    <string name="service_description">선택한 앱에서 입력 포커스가 없으면 입력란에 포커스를 요청하고, 실패하면 입력란이나 같은 영역의 상위 요소를 클릭하거나 입력란 가운데를 탭합니다. Gemini와 Google 검색은 함께 켜집니다. 차단 진단에 창의 패키지명과 상태를 표시하며 창 제목은 기록하지 않습니다. 단축키 사용 중 Android가 다른 앱의 키 입력도 전달할 수 있습니다. 선택한 앱의 지정된 단축키만 처리하고 다른 키는 그대로 통과시킵니다. 진단을 위해 마지막 키 수신 시각과 조합 키를 누른 상태의 Enter·위아래 화살표·Page Up/Down, 앱 패키지명과 처리 결과만 잠시 메모리에 보관합니다. 입력한 글자는 기록하지 않습니다. 스크롤할 때 화면을 쓸어 넘길 수 있습니다. 전송할 때만 입력란이 비었는지 확인하고, 전송 버튼을 찾기 위해 주변 버튼과 하위 요소의 이름과 설명을 읽습니다. 입력란 오른쪽이나 Gemini 입력 영역 오른쪽 아래의 버튼을 위치로 선택할 수 있고, 클릭이 실패하고 내용이 남아 있으면 같은 버튼을 한 번 탭할 수 있습니다. 실패 진단에는 주변 버튼 정보와 미리 정한 이름에 일치하는 짧은 설명만 표시합니다. 메시지는 기록하지 않습니다.</string>
+    <string name="service_description">선택한 앱에서 입력 포커스가 없으면 입력란에 포커스를 요청하고, 실패하면 입력란이나 같은 영역의 상위 요소를 클릭하거나 입력란 가운데를 탭합니다. Gemini와 Google 검색은 함께 켜집니다. 차단 진단에 창의 패키지명과 상태를 표시하며 창 제목은 기록하지 않습니다. 단축키 사용 중 Android가 다른 앱의 키 입력도 전달할 수 있습니다. 선택한 앱의 지정된 단축키만 처리하고 다른 키는 그대로 통과시킵니다. 진단을 위해 마지막 키 수신 시각과 조합 키를 누른 상태의 Enter·위아래 화살표·Page Up/Down, 앱 패키지명과 처리 결과만 잠시 메모리에 보관합니다. 입력한 글자는 기록하지 않습니다. 스크롤할 때 화면을 쓸어 넘길 수 있습니다. 외부 키보드가 연결돼 있을 때 선택한 앱에서 화면 키보드를 숨길 수 있고, 키보드 연결이 끊기거나 포커스 키퍼를 끄면 다시 보이게 해요. 전송할 때만 입력란이 비었는지 확인하고, 전송 버튼을 찾기 위해 주변 버튼과 하위 요소의 이름과 설명을 읽습니다. 입력란 오른쪽이나 Gemini 입력 영역 오른쪽 아래의 버튼을 위치로 선택할 수 있고, 클릭이 실패하고 내용이 남아 있으면 같은 버튼을 한 번 탭할 수 있습니다. 실패 진단에는 주변 버튼 정보와 미리 정한 이름에 일치하는 짧은 설명만 표시합니다. 메시지는 기록하지 않습니다.</string>
+    <string name="update_channel">업데이트 알림</string>
+    <string name="ready_note_title">새 업데이트가 준비됐어요</string>
+    <string name="ready_note_text">눌러서 앱을 열고 설치해 주세요.</string>
+    <string name="broken_note_title">업데이트 뒤 접근성이 다시 연결되지 않았어요</string>
+    <string name="broken_note_text">눌러서 접근성 설정에서 포커스 키퍼를 껐다가 다시 켜 주세요.</string>
     <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/background</item>
         <item name="android:fontFamily">sans</item>

@@ -13,6 +13,7 @@ internal const val APPS = "apps"
 internal const val SCROLL = "scroll"
 internal const val SEND = "send"
 internal const val USE_CTRL = "scroll_ctrl"
+internal const val HIDE_KEYBOARD = "hide_keyboard"
 
 internal enum class SendIssue(val reason: String) {
     INPUT("입력란을 확인할 수 없음"),
@@ -35,6 +36,8 @@ class KeeperApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Errors.init(this)
+        runCatching { loadReconnect() }
+        runCatching { scheduleUpdates() }
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             try {

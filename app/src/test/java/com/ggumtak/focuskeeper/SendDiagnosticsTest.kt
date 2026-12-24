@@ -23,7 +23,7 @@ class SendDiagnosticsTest {
         assertEquals("?", SendDiagnostics.className("Free text\nsecond line"))
         assertEquals("?", SendDiagnostics.className("a".repeat(500)))
         val target = SendTarget(SendMatch.ID, BoxBounds(1, 2, 3, 4), "Private text", "tag")
-        assertEquals("ID ? [1,2][3,4]", target.summary())
+        assertEquals("ID ? #웹·태그 [1,2][3,4]", target.summary())
     }
 
     @Test fun compactRowsNeverIncludeThePackageOrFreeFormTestTags() {

@@ -91,14 +91,24 @@ private fun ToggleRow(
 }
 
 @Composable
-private fun PreferenceToggle(label: String, setting: String, changed: (Boolean) -> Unit = {}) {
-    val prefs = LocalContext.current.settings
+internal fun PreferenceToggle(
+    label: String, setting: String, prefs: SharedPreferences = LocalContext.current.settings,
+    changed: (Boolean) -> Unit = {},
+) {
     var checked by remember(setting) { mutableStateOf(prefs.getBoolean(setting, true)) }
     ToggleRow(label, checked) { value ->
         checked = value
-        changed(value)
         prefs.edit { putBoolean(setting, value) }
+        changed(value)
     }
+}
+
+@Composable
+internal fun ToggleHelp(text: String) {
+    Text(
+        text, Modifier.padding(start = 18.dp, end = 18.dp, bottom = 14.dp),
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable
@@ -283,6 +293,9 @@ internal fun SettingsScreen(
                     PreferenceToggle("포커스 키퍼 사용", MASTER) { master = it }
                     HorizontalDivider(Modifier.padding(horizontal = 18.dp))
                     PreferenceToggle("블루투스/외부 키보드가 연결돼 있을 때만", KEYBOARD) { only = it }
+                    HorizontalDivider(Modifier.padding(horizontal = 18.dp))
+                    PreferenceToggle("화면 키보드 숨기기", HIDE_KEYBOARD)
+                    ToggleHelp("외부 키보드가 연결돼 있을 때 선택한 앱에서만 숨기고, 연결이 끊기면 다시 나와요. 한자나 일본어 후보를 고를 때처럼 화면 키보드가 필요하면 꺼 주세요.")
                 }
             }
         }

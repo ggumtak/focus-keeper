@@ -111,6 +111,8 @@ internal class UpdateFiles(private val dir: File) {
 
     fun checksum(): String? = if (sum.length() in 1..SUM_LIMIT) parseChecksum(sum.readText()) else null
 
+    fun holds(release: Release) = apk.length() == release.bytes && checksum() != null
+
     suspend fun download(release: Release, progress: suspend (Int) -> Unit) {
         clean()
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException()

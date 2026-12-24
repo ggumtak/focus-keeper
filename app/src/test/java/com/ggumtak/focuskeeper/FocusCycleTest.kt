@@ -115,6 +115,51 @@ class FocusCycleTest {
         assertEquals(Action.FOCUS, act(3400))
     }
 
+    @Test fun fingerScrollWithoutAKeyboardNeverTakesFocusBack() {
+        cycle.event(window, Change.CONTENT, 0)
+        cycle.moved(window, 100, raisesKeyboard = true)
+        assertNull(cycle.due)
+        for (time in 200L..20_000L step 300) cycle.event(window, Change.CONTENT, time)
+        cycle.event(window, Change.FOCUS, 20_100)
+        assertNull(cycle.due)
+        cycle.typing()
+        cycle.event(window, Change.KEY, 20_200)
+        assertEquals(Action.FOCUS, act(20_200))
+        cycle.moved(window, 21_000, raisesKeyboard = true)
+        cycle.event(window, Change.WINDOW, 22_000)
+        assertEquals(Action.FOCUS, act(22_400))
+    }
+
+    @Test fun checksWaitForTheChatToRestButStreamingCannotHoldThem() {
+        cycle.event(window, Change.CONTENT, 0)
+        cycle.moved(window, 300, raisesKeyboard = false)
+        cycle.event(window, Change.CONTENT, 310)
+        assertFalse(cycle.ready(799))
+        assertTrue(cycle.ready(800))
+        cycle.reset()
+        for (time in 1000L..2500L step 100) {
+            cycle.moved(window, time, raisesKeyboard = false)
+            cycle.event(window, Change.CONTENT, time)
+        }
+        assertEquals(Action.FOCUS, act(2500))
+    }
+
+    @Test fun noGestureLandsUnderAScrollingFinger() {
+        cycle.event(window, Change.WINDOW, 0)
+        act(400)
+        act(800)
+        act(1200)
+        cycle.moved(window, 1500, raisesKeyboard = false)
+        assertNull(act(2000 - 1))
+        assertEquals(Action.TAP, act(cycle.due!!))
+    }
+
+    @Test fun typingAfterAShortcutScrollRestoresFocusAtOnce() {
+        cycle.afterScroll(window, 1000)
+        cycle.event(window, Change.KEY, 1100)
+        assertEquals(Action.FOCUS, act(1100))
+    }
+
     @Test fun rollingLimitSurvivesWindowAndFocusResetsAndExpires() {
         val budget = AttemptBudget(3)
         for (time in listOf(0L, 1000L, 2000L)) {

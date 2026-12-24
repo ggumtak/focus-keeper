@@ -1,5 +1,7 @@
 package com.ggumtak.focuskeeper
 
+import kotlin.math.abs
+
 internal data class Field(
     val viewId: String?,
     val left: Int,
@@ -10,14 +12,34 @@ internal data class Field(
     val visible: Boolean = true,
     val enabled: Boolean = true,
     val focusable: Boolean = true,
+    val type: String? = null,
+    val strong: Boolean = editable,
+    val password: Boolean = false,
+    val search: Boolean = false,
 ) {
     val width get() = right - left
+    val kind get() = SendDiagnostics.className(type).substringAfterLast('.')
 
     fun matches(other: Field): Boolean {
         if (viewId != null && other.viewId != null && viewId != other.viewId) return false
         return left == other.left && right == other.right && top == other.top && bottom == other.bottom
     }
+
+    /** The same box after it grew with the text or moved with the layout. */
+    fun resembles(other: Field): Boolean {
+        val slack = maxOf(8, other.width / 20)
+        return viewId == other.viewId && type == other.type && search == other.search &&
+            abs(left - other.left) <= slack && abs(right - other.right) <= slack
+    }
+
+    fun summary() = "$kind #${SendDiagnostics.idName(viewId)} [$left,$top][$right,$bottom]"
+    fun flags() = listOfNotNull(
+        if (strong) null else "붙여넣기만", if (visible) null else "안 보임", if (enabled) null else "비활성",
+        if (focusable) null else "포커스 불가", if (search) "검색" else null, if (password) "비밀번호" else null,
+    ).joinToString(" · ")
 }
+
+internal class FocusChoice(val field: Field, val reason: String)
 
 internal object FocusPolicy {
     fun allowed(
@@ -31,23 +53,38 @@ internal object FocusPolicy {
     ): Boolean = selected && (!keyboardOnly || keyboard) && interactive && !locked &&
         foreground && !textFocused
 
-    fun pick(fields: List<Field>, previous: Field?, windowWidth: Int): Field? {
+    private val searchId = Regex("search|query")
+    private val searchHint = Regex("^(search|find)\\b.*|^검색.*|.*검색(하기|하세요|해 보세요)?[.…]*$")
+
+    fun searchBox(id: String?, type: CharSequence?, hint: CharSequence?): Boolean =
+        searchId.containsMatchIn(id.orEmpty().substringAfterLast('/').lowercase()) ||
+            type?.contains("Search") == true || hint != null && searchHint.matches(hint.trim().toString().lowercase())
+
+    fun pick(fields: List<Field>, previous: Field?, windowWidth: Int, screenHeight: Int = Int.MAX_VALUE) =
+        choose(fields, previous, windowWidth, screenHeight)?.field
+
+    fun choose(fields: List<Field>, previous: Field?, windowWidth: Int, screenHeight: Int): FocusChoice? {
         val candidates = fields.filter {
-            it.editable && it.visible && it.enabled && it.width > 0 && it.bottom > it.top
+            it.editable && it.visible && it.enabled && !it.password && it.width > 0 && it.bottom > it.top
         }
         if (previous != null) {
-            candidates.firstOrNull { it.matches(previous) }?.let { return it }
+            candidates.firstOrNull { it.matches(previous) }?.let { return FocusChoice(it, "기억한 위치") }
             previous.viewId?.let { id ->
-                candidates.singleOrNull { it.viewId == id }?.let { return it }
+                candidates.singleOrNull { it.viewId == id }?.let { return FocusChoice(it, "기억한 ID") }
             }
+            candidates.filter { it.resembles(previous) }.minByOrNull { abs(it.bottom - previous.bottom) }
+                ?.let { return FocusChoice(it, "기억한 모양") }
         }
+        // Some composers are named like a search box, but those sit in the lower half.
+        val usable = candidates.filter { !it.search || it.bounds.centerY >= screenHeight / 2 }
         // Avoid preferring a tiny control below a full-width message composer.
-        val wide = candidates.filter { it.width >= windowWidth / 3 }
-        return wide.ifEmpty { candidates }.maxWithOrNull(compareBy({ it.bottom }, { it.width }))
+        return usable.maxWithOrNull(compareBy(
+            { !it.search }, { it.strong }, { it.width >= windowWidth / 3 }, { it.bottom }, { it.width },
+        ))?.let { FocusChoice(it, "아래쪽 넓은 칸") }
     }
 }
 
-internal enum class Change { WINDOW, CONTENT, FOCUS }
+internal enum class Change { WINDOW, CONTENT, FOCUS, KEY }
 internal enum class Action(val label: String) {
     FOCUS("포커스 요청"), CLICK("입력칸 클릭"), PARENT("상위 입력칸 클릭"), TAP("탭"),
 }
@@ -73,6 +110,7 @@ internal class AttemptBudget(private val limit: Int = 16) {
 }
 
 internal class FocusCycle {
+    private companion object { const val MOVING = 500L }
     private var window: WindowKey? = null
     private var deadline: Long? = null
     private var nextAllowed = 0L
@@ -81,20 +119,43 @@ internal class FocusCycle {
     private var scrolling = false
     private var scrollTime = 0L
     private var checksLeft = 0
+    private var movingSince = 0L
+    private var movedAt = -MOVING
+    // Without a physical keyboard, taking focus back would raise the on-screen one over the chat.
+    private var reading = false
     var due: Long? = null
         private set
+
+    private fun moving(now: Long) = now - movedAt < MOVING
+
+    /** The chat moved. Checks wait for it to rest, but streaming that keeps scrolling cannot
+     * hold them past the usual deadline. */
+    fun moved(key: WindowKey, now: Long, raisesKeyboard: Boolean) {
+        if (!moving(now)) movingSince = now
+        movedAt = now
+        if (raisesKeyboard) {
+            reset(key)
+            reading = true
+        } else due = due?.let { maxOf(it, restAt()) }
+    }
+
+    private fun restAt() = minOf(movedAt + MOVING, movingSince + 1_500)
+    fun typing() { reading = false }
 
     // Debounce ordinary bursts, but never let streaming updates move the hard deadline.
     fun event(key: WindowKey, change: Change, now: Long) {
         if (key != window) reset(key)
+        if (change == Change.WINDOW) reading = false
+        if (reading) return
         if (scrolling) {
-            if (now - scrollTime < 1_500) return
+            if (change != Change.KEY && now - scrollTime < 1_500) return
             reset(key)
         }
         checksLeft = 2
         val end = deadline ?: (now + 1_500).also { deadline = it }
-        val settle = if (change == Change.FOCUS) 300L else 400L
+        val settle = when (change) { Change.KEY -> 0L; Change.FOCUS -> 300L; else -> 400L }
         due = minOf(end, maxOf(nextAllowed, now + settle))
+        if (change == Change.CONTENT && moving(now)) due = maxOf(due!!, restAt())
     }
 
     fun afterScroll(key: WindowKey, now: Long) {
@@ -120,6 +181,11 @@ internal class FocusCycle {
             nextAllowed = 0
         }
         if (now < nextAllowed) {
+            recheck(now)
+            return null
+        }
+        // A gesture now would take over the finger that is scrolling.
+        if (moving(now) && tap && (stage == Action.TAP || stage == Action.PARENT && !parent)) {
             recheck(now)
             return null
         }
@@ -160,6 +226,7 @@ internal class FocusCycle {
     }
 
     fun focused() {
+        reading = false
         if (scrolling) due = null else pause()
     }
 
@@ -175,6 +242,7 @@ internal class FocusCycle {
 
     fun reset(key: WindowKey? = null) {
         pause()
+        reading = false
         window = key
     }
 }

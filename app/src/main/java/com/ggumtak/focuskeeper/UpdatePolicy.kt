@@ -95,17 +95,19 @@ internal data class UpdateState(
     val percent: Int = 0,
     val problem: UpdateProblem? = null,
     val session: Int? = null,
+    /** The file is already here, waiting for the user. It is verified again before installing. */
+    val ready: Boolean = false,
 ) {
-    fun checked(newer: Release?): UpdateState = when {
+    fun checked(newer: Release?, ready: Boolean = false): UpdateState = when {
         phase != Phase.QUIET && phase != Phase.CHECKING -> this
-        newer != null -> UpdateState(Phase.AVAILABLE, newer)
+        newer != null -> UpdateState(Phase.AVAILABLE, newer, ready = ready)
         else -> UpdateState(Phase.CURRENT)
     }
 
     fun start(): UpdateState = when {
         phase !in setOf(Phase.AVAILABLE, Phase.ERROR, Phase.PAUSED) -> this
         release == null || problem == UpdateProblem.SIGNER -> UpdateState(Phase.CHECKING)
-        problem == UpdateProblem.PERMISSION -> UpdateState(Phase.VERIFYING, release)
+        ready || problem == UpdateProblem.PERMISSION -> UpdateState(Phase.VERIFYING, release)
         else -> UpdateState(Phase.DOWNLOADING, release)
     }
 
@@ -136,7 +138,7 @@ internal data class UpdateState(
     }
 
     fun failed(error: UpdateProblem) = when (phase) {
-        Phase.QUIET -> UpdateState(if (release == null) Phase.IDLE else Phase.AVAILABLE, release)
+        Phase.QUIET -> UpdateState(if (release == null) Phase.IDLE else Phase.AVAILABLE, release, ready = ready)
         Phase.CHECKING -> UpdateState(Phase.ERROR, problem = error)
         else -> UpdateState(Phase.ERROR, release, problem = error)
     }

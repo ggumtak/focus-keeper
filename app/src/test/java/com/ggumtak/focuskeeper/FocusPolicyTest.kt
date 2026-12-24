@@ -29,7 +29,7 @@ class FocusPolicyTest {
     @Test fun repeatedIdsUseGeometry() {
         val duplicate = chat.copy(viewId = search.viewId)
         assertEquals(search, FocusPolicy.pick(listOf(duplicate, search), search, 1000))
-        assertEquals(duplicate, FocusPolicy.pick(listOf(duplicate, search), search.copy(left = 2), 1000))
+        assertEquals(search, FocusPolicy.pick(listOf(duplicate, search), search.copy(left = 2), 1000))
     }
 
     @Test fun staleOrUnusableMatchesAreIgnored() {
@@ -39,7 +39,7 @@ class FocusPolicyTest {
         )
         assertNull(FocusPolicy.pick(invalid, chat, 1000))
         assertNull(FocusPolicy.pick(emptyList(), null, 1000))
-        assertEquals(search, FocusPolicy.pick(invalid + search, chat, 1000))
+        assertEquals(tiny, FocusPolicy.pick(invalid + tiny, chat, 1000))
     }
 
     @Test fun everyGateMustPass() {
