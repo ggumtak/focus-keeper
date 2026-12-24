@@ -33,7 +33,7 @@ private const val EVENTS = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
 /** Time for Android to drop the touch layer before a gesture reaches the same place. */
 internal const val GESTURE_WAIT = 60L
 private const val RAISED = "raised"
-private const val SETTLE = 400L
+private const val FOLLOW = 200L
 
 class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val thread = HandlerThread("Keeper")
@@ -85,6 +85,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val gate = KeyboardGate()
     private val layer = TouchLayer(this, ::touched)
     private var layerRest = 0L
+    private var followUntil = 0L
     // The keyboard app was hidden when it was told to stay down, so it may come back once.
     @Volatile private var mayReturn = false
     private var messageBox: Pair<WindowKey, Field>? = null
@@ -397,6 +398,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (time - lastTyped < 2_000) return
         lastTyped = time
         worker.post {
+            // The first key may bring up a thin bar that pushes the box up.
+            if (gate.state == KeyboardGate.State.HELD) follow()
             guarded {
                 if (!power.isInteractive || keyguard.isKeyguardLocked) return@guarded
                 val front = resolveWindow(packages) ?: return@guarded
@@ -411,14 +414,14 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val watchKeyboard: Runnable = Runnable {
         protect("화면 키보드") {
             if (gate.state == KeyboardGate.State.FREE) return@protect
-            watch() // First, so an error below cannot end the watch with the keyboard still allowed.
+            watch(if (now() < followUntil) FOLLOW else 1_000L) // First, so an error below cannot end the watch with the keyboard still allowed.
             var owner: String? = null
             val front = resolveWindow(packages, locked = keyguard.isKeyguardLocked, observed = { pkg, _ ->
                 owner = pkg?.let(AppAliases::canonical)
             })
             front?.root?.release()
             // A window change may briefly leave no owner.
-            misses = if (owner == null) misses + 1 else 0
+            if (owner != null) misses = 0 else if (now() >= followUntil) misses++
             if (!attached || misses >= 2 || owner != null && owner !in packages)
                 return@protect releaseKeyboard()
             closeIfDone()
@@ -434,6 +437,12 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private fun watch(delay: Long = 1_000L) {
         worker.removeCallbacks(watchKeyboard)
         worker.postDelayed(watchKeyboard, delay)
+    }
+
+    /** The box is about to move, so check often for a moment. */
+    private fun follow() {
+        followUntil = now() + 1_500L
+        watch(FOLLOW)
     }
 
     /** The keyboard moves the box without telling this service, so follow the focused box. */
@@ -488,7 +497,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (softKeyboardController.showMode == SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         updatePrefs.edit().remove(RAISED).apply()
-        watch(SETTLE) // The box is about to move back down.
+        follow()
     }
 
     /** Android undoes a raise by itself, except when the phone restarts during one. */
@@ -507,7 +516,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             mayReturn = false
             softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
-            watch(SETTLE)
+            follow()
         } else if (tries > 0) {
             worker.postDelayed({ protect("화면 키보드") { settleReturn(tries - 1) } }, 150L)
         }
@@ -546,8 +555,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     private fun aim(key: WindowKey, field: Field) {
         if (field.search || field.password || !field.strong) return
-        // Still moving, so look again soon.
-        if (gate.state == KeyboardGate.State.HELD && messageBox?.second?.matches(field) == false) watch(SETTLE)
+        // It may still be moving.
+        if (gate.state == KeyboardGate.State.HELD && messageBox?.second?.bounds.let { it != null && it != field.bounds }) follow()
         messageBox = key to field
     }
 
