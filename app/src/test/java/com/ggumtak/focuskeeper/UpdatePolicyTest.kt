@@ -131,7 +131,9 @@ class UpdatePolicyTest {
         val cancelled = installing.finished(42, UpdateProblem.CANCELLED)
         assertEquals(UpdateProblem.CANCELLED, cancelled.problem)
         assertEquals(cancelled, cancelled.finished(42, null))
-        assertEquals(offered.start(), cancelled.start())
+        assertEquals(Phase.VERIFYING, cancelled.start().phase)
+        assertEquals(offered.copy(ready = true), cancelled.postpone())
+        assertEquals(offered.start(), installing.finished(42, UpdateProblem.INVALID).start())
     }
 
     @Test fun aDownloadedUpdateIsVerifiedAgainInsteadOfDownloaded() {
@@ -141,6 +143,19 @@ class UpdatePolicyTest {
         assertTrue(ready.copy(phase = Phase.QUIET).failed(UpdateProblem.NETWORK).ready)
         assertEquals(Phase.DOWNLOADING, ready.start().failed(UpdateProblem.INVALID).start().phase)
         assertFalse(ready.copy(phase = Phase.CHECKING).checked(release.copy(tag = "v1.3.0")).ready)
+    }
+
+    @Test fun aFinishedOrFailedCheckLooksAgainButAFailedInstallWaits() {
+        assertTrue(UpdateState(Phase.SUCCESS).rechecks)
+        assertTrue(UpdateState(Phase.CHECKING).failed(UpdateProblem.NETWORK).rechecks)
+        assertFalse(offered.start().failed(UpdateProblem.INTERRUPTED).rechecks)
+    }
+
+    @Test fun onlyASilentRefusalOpensTheNotificationSettings() {
+        assertTrue(notAsked(granted = false, couldExplain = false, canExplain = false))
+        assertFalse(notAsked(granted = false, couldExplain = false, canExplain = true)) // First refusal.
+        assertFalse(notAsked(granted = false, couldExplain = true, canExplain = false)) // Second refusal.
+        assertFalse(notAsked(granted = true, couldExplain = false, canExplain = false))
     }
 
     @Test fun onlyAServiceThatWasOnIsReportedAfterAnUpdate() {

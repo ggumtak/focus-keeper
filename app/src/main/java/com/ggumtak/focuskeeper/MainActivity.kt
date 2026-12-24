@@ -155,6 +155,12 @@ class MainActivity : ComponentActivity() {
         updater.visible()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // The update notification may arrive over this already visible screen.
+        updater.visible()
+    }
+
     override fun onStop() {
         if (!isChangingConfigurations) updater.hidden()
         super.onStop()

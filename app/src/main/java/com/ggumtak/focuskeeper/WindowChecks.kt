@@ -57,6 +57,7 @@ internal fun AccessibilityNodeInfo.field(): Field {
         editable, isVisibleToUser, isEnabled, isFocusable,
         className?.toString(), editable && strongInput(), isPassword,
         editable && FocusPolicy.searchBox(viewIdResourceName, className, hintText),
+        packageName?.toString(),
     )
 }
 

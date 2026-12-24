@@ -16,6 +16,7 @@ internal data class Field(
     val strong: Boolean = editable,
     val password: Boolean = false,
     val search: Boolean = false,
+    val pkg: String? = null,
 ) {
     val width get() = right - left
     val kind get() = SendDiagnostics.className(type).substringAfterLast('.')
@@ -32,7 +33,7 @@ internal data class Field(
             abs(left - other.left) <= slack && abs(right - other.right) <= slack
     }
 
-    fun summary() = "$kind #${SendDiagnostics.idName(viewId)} [$left,$top][$right,$bottom]"
+    fun summary() = "$kind #${SendDiagnostics.idName(viewId, pkg)} [$left,$top][$right,$bottom]"
     fun flags() = listOfNotNull(
         if (strong) null else "붙여넣기만", if (visible) null else "안 보임", if (enabled) null else "비활성",
         if (focusable) null else "포커스 불가", if (search) "검색" else null, if (password) "비밀번호" else null,

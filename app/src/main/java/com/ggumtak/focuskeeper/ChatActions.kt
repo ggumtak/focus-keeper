@@ -251,7 +251,7 @@ internal class ChatActions(
             .sortedBy { (_, box) -> kotlin.math.abs(box.centerY - input.centerY) +
                 kotlin.math.abs(box.right - input.right) }
             .map { (node, box) -> SendDiagnostics.control(
-                node.className, node.viewIdResourceName, node.contentDescription, box, node.isEnabled,
+                node.className, node.viewIdResourceName, node.packageName, node.contentDescription, box, node.isEnabled,
             ) }
         return SendDiagnostics.nearby(nodes)
     }
@@ -315,7 +315,8 @@ internal class ChatActions(
         if (choice != null) {
             val (control, button) = candidates[choice.index]
             target = control.node
-            picked = SendTarget(choice.method, button.box, target.className?.toString() ?: "?", button.viewId)
+            picked = SendTarget(choice.method, button.box, target.className?.toString() ?: "?",
+                button.viewId, target.packageName?.toString())
             if (prior != null && !prior.canRetry(field, picked)) return skip(SendIssue.CHANGED, count)
         } else if (prior == null && SendPolicy.allowFallback(observed, complete) && imeSend(input)) {
             target = input

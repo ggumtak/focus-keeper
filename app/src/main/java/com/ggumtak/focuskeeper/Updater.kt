@@ -62,11 +62,10 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.Main.immediate) { state = transform(state) }
 
     fun visible() {
-        when (state.phase) {
-            Phase.STARTING -> runTask { restore() }
-            Phase.IDLE, Phase.CURRENT, Phase.AVAILABLE -> check(quiet = true)
-            Phase.PAUSED -> start()
-            else -> Unit
+        when {
+            state.phase == Phase.STARTING -> runTask { restore() }
+            state.phase == Phase.PAUSED -> start()
+            state.rechecks -> check(quiet = true)
         }
     }
 
@@ -76,13 +75,13 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
                 task?.cancel()
                 state = state.failed(UpdateProblem.NETWORK)
             }
-            Phase.STARTING, Phase.IDLE, Phase.CURRENT, Phase.AVAILABLE -> task?.cancel()
+            Phase.STARTING -> task?.cancel()
             Phase.CHECKING -> {
                 task?.cancel()
                 state = UpdateState(Phase.IDLE)
             }
             Phase.DOWNLOADING -> cancel(paused = true)
-            else -> Unit
+            else -> if (state.rechecks) task?.cancel()
         }
     }
 
@@ -101,7 +100,7 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
             continueAfterSettings(next)
             return
         }
-        val ready = session < 0 && next != null && app.downloaded(next)
+        val ready = next != null && app.downloaded(next)
         if (!ready) files.clean()
         prefs.edit().remove("permission").apply()
         if (session >= 0) {
@@ -111,13 +110,13 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
                 return
             }
             if (InstallReceiver.result.value?.id == session) {
-                change { UpdateState(Phase.INSTALLING, next, session = session) }
+                change { UpdateState(Phase.INSTALLING, next, session = session, ready = ready) }
                 return
             }
             // A killed process may have lost the pending confirmation intent.
             abandon(session)
             prefs.edit().remove("session").apply()
-            change { UpdateState(Phase.ERROR, next, problem = UpdateProblem.INSTALL) }
+            change { UpdateState(Phase.ERROR, next, problem = UpdateProblem.INSTALL, ready = ready) }
             return
         }
         val due = updateDue(prefs.getLong("last", 0L), System.currentTimeMillis())
@@ -172,11 +171,9 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
 
     fun postpone() {
         if (state.phase != Phase.PERMISSION && state.phase != Phase.ERROR) return
-        state = UpdateState(if (state.release == null) Phase.IDLE else Phase.AVAILABLE, state.release)
-        runTask {
-            prefs.edit().remove("permission").apply()
-            files.clean()
-        }
+        state = state.postpone()
+        prefs.edit().remove("permission").apply()
+        if (!state.ready) runTask { files.clean() }
     }
 
     fun openingSettings() {
@@ -207,6 +204,7 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
         var committed = false
         try {
             app.verifyDownload(files, release)
+            prefs.edit().putString("ready", release.tag).apply()
             val allowed = app.packageManager.canRequestPackageInstalls()
             if (!allowed) {
                 retain = true
@@ -215,9 +213,11 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
             }
             // PackageInstaller stages its own copy while the verified APK still exists.
             if (!hasStagingSpace(files.apk.usableSpace, release.bytes)) throw UpdateFailure(UpdateProblem.SPACE)
+            // Kept until the update is really installed, so cancelling costs no second download.
+            retain = true
             change { it.verified(true) }
             val id = app.installDownload(files) { session ->
-                if (!prefs.edit().remove("permission").putInt("session", session).commit())
+                if (!prefs.edit().remove("permission").putInt("session", session).rememberService().commit())
                     throw UpdateFailure(UpdateProblem.SPACE)
             }
             committed = true
@@ -226,7 +226,6 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
             if (!committed) prefs.edit().remove("permission").remove("session").apply()
             throw e
         } finally {
-            // Once committed, Android owns a separate copy in its installer session.
             if (!retain) files.clean()
         }
     }
@@ -238,10 +237,11 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
     fun finish(id: Int, error: UpdateProblem?) {
         if (state.phase != Phase.INSTALLING || state.session != id) return
         state = state.finished(id, error)
+        val ready = state.ready
+        prefs.edit().remove("session").apply()
         runTask {
             if (error != null) abandon(id)
-            prefs.edit().remove("session").apply()
-            files.clean()
+            if (!ready) files.clean()
         }
     }
 }

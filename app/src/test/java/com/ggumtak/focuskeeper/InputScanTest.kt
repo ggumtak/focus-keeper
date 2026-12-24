@@ -26,7 +26,7 @@ private object PlainTree : NodeTree<Node> {
     override fun candidate(node: Node) = node.edit
     override fun field(node: Node) = with(node) {
         Field(id, box.left, box.top, box.right, box.bottom, edit, shown, type = type, password = password,
-            search = edit && FocusPolicy.searchBox(id, type, hint))
+            search = edit && FocusPolicy.searchBox(id, type, hint), pkg = "a.b")
     }
     override fun release(node: Node) = Unit
 }

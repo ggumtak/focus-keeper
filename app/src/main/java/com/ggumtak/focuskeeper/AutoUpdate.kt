@@ -27,6 +27,7 @@ import java.io.File
 internal const val AUTO_DOWNLOAD = "auto"
 private const val SERVICE_ON = "serviceOn"
 private const val RECONNECT = "reconnect"
+private const val BAD = "bad"
 private const val JOB_ID = 1
 private const val READY_NOTE = 1
 private const val BROKEN_NOTE = 2
@@ -94,51 +95,73 @@ class UpdateJob : JobService() {
 
     private suspend fun downloadAhead() {
         val prefs = updatePrefs
+        val files = updateFiles
         val pending = prefs.cachedRelease()?.takeIf { it.code > BuildConfig.VERSION_CODE }
         // Never touch files while an install waits for the user.
         if (pending != null && (prefs.getInt("session", -1) >= 0 || prefs.contains("permission") &&
                 !updateDue(prefs.getLong("savedAt", 0L), System.currentTimeMillis()))) return
+        if (pending == null) {
+            // Left by the install of this very version. Paired with a newer tag it would look like a failed one.
+            if (!prefs.edit().remove("session").commit()) throw UpdateFailure(UpdateProblem.SPACE)
+            files.clean()
+        }
         val next = prefs.fetchRelease() ?: return
         if (!downloaded(next)) {
-            val files = updateFiles
-            files.download(next) {}
+            // A broken release stays broken. The user can still try it from the app.
+            if (prefs.getString(BAD, null) == next.tag) return
             try {
+                files.download(next) {}
                 verifyDownload(files, next)
             } catch (e: Exception) {
                 files.clean()
+                if (e is UpdateFailure && e.problem.broken) prefs.edit().putString(BAD, next.tag).apply()
                 throw e
             }
             prefs.edit().putString("ready", next.tag).apply()
         }
         if (prefs.getString("notified", null) == next.tag) return
-        prefs.edit().putString("notified", next.tag).apply()
-        val open = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        note(READY_NOTE, R.string.ready_note_title, R.string.ready_note_text, open)
+        // Reuse the open screen instead of stacking a second one with its own update state.
+        val open = Intent(this, MainActivity::class.java).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        if (note(READY_NOTE, R.string.ready_note_title, R.string.ready_note_text, open))
+            prefs.edit().putString("notified", next.tag).apply()
     }
 }
 
-/** Android drops the notification by itself while the user has not allowed them. */
-private fun Context.note(id: Int, title: Int, text: Int, open: Intent) {
-    val manager = getSystemService(NotificationManager::class.java) ?: return
+/** False while the user has not allowed notifications, so a later one is not lost. */
+private fun Context.note(id: Int, title: Int, text: Int, open: Intent): Boolean {
+    val manager = getSystemService(NotificationManager::class.java) ?: return false
     manager.createNotificationChannel(
         NotificationChannel("updates", getString(R.string.update_channel), NotificationManager.IMPORTANCE_DEFAULT))
+    if (!manager.areNotificationsEnabled() ||
+        manager.getNotificationChannel("updates")?.importance == NotificationManager.IMPORTANCE_NONE) return false
     manager.notify(id, Notification.Builder(this, "updates")
         .setSmallIcon(R.drawable.keeper_mark).setContentTitle(getString(title)).setContentText(getString(text))
         .setStyle(Notification.BigTextStyle().bigText(getString(text))).setAutoCancel(true)
         .setContentIntent(PendingIntent.getActivity(this, id, open, PendingIntent.FLAG_IMMUTABLE)).build())
+    return true
 }
 
 private fun Context.clearNote(id: Int) = getSystemService(NotificationManager::class.java)?.cancel(id)
 
 internal fun Context.serviceChanged(on: Boolean) {
     updatePrefs.edit().putBoolean(SERVICE_ON, on).apply()
-    if (on) clearNote(BROKEN_NOTE)
+    if (!on) return
+    clearNote(BROKEN_NOTE)
+    val saved = updatePrefs.getString(RECONNECT, null)
+    if (Reconnect.entries.any { it.broken && it.note == saved }) saveReconnect(Reconnect.LATE)
 }
 
+/** Force stop also turns the service off without a word, so ask right before an update instead. */
+internal fun SharedPreferences.Editor.rememberService(): SharedPreferences.Editor =
+    putBoolean(SERVICE_ON, Diagnostics.connected)
+
 internal enum class Reconnect(val label: String) {
-    AUTOMATIC("자동으로 다시 연결됨"), WAITING("켜져 있지만 연결 안 됨"), TURNED_OFF("꺼짐"), UNUSED("사용 안 함");
+    AUTOMATIC("자동으로 다시 연결됨"), WAITING("켜져 있지만 연결 안 됨"), TURNED_OFF("꺼짐"), UNUSED("사용 안 함"),
+    LATE("연결 안 됐다가 나중에 연결됨");
 
     val broken get() = this == WAITING || this == TURNED_OFF
+    val note get() = "${BuildConfig.VERSION_NAME} $label"
 
     companion object {
         fun of(connected: Boolean, listed: Boolean, wasOn: Boolean) = when {
@@ -152,6 +175,11 @@ internal enum class Reconnect(val label: String) {
 
 internal fun Context.loadReconnect() {
     Diagnostics.reconnect = updatePrefs.getString(RECONNECT, null)
+}
+
+private fun Context.saveReconnect(result: Reconnect) {
+    updatePrefs.edit().putString(RECONNECT, result.note).apply()
+    loadReconnect()
 }
 
 /** The user may not notice a service that stayed off after an update, so check and say so. */
@@ -176,8 +204,7 @@ class UpdatedReceiver : BroadcastReceiver() {
                 ComponentName.unflattenFromString(it) == ComponentName(this, KeeperService::class.java)
             }
         val result = Reconnect.of(Diagnostics.connected, listed, updatePrefs.getBoolean(SERVICE_ON, false))
-        updatePrefs.edit().putString(RECONNECT, "${BuildConfig.VERSION_NAME} ${result.label}").apply()
-        loadReconnect()
+        saveReconnect(result)
         if (result.broken) note(BROKEN_NOTE, R.string.broken_note_title, R.string.broken_note_text,
             Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }

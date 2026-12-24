@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -49,8 +50,16 @@ internal fun InfoScreen(
     fun snapshot() = Diagnostics.report(context.settings.getBoolean(MASTER, true), keyboard, selected, BuildConfig.VERSION_NAME)
     val notes = remember { context.getSystemService(NotificationManager::class.java) }
     var notesOn by remember { mutableStateOf(notes?.areNotificationsEnabled() == true) }
-    var asked by rememberSaveable { mutableStateOf(false) }
-    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { notesOn = it }
+    val activity = LocalActivity.current
+    fun canExplain() = Build.VERSION.SDK_INT >= 33 &&
+        activity?.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS) == true
+    fun openNotes() = context.open(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName), "알림 설정 화면을 열 수 없어요.")
+    var couldExplain by rememberSaveable { mutableStateOf(false) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        notesOn = notes?.areNotificationsEnabled() == true
+        if (notAsked(granted, couldExplain, canExplain())) openNotes()
+    }
     var report by remember { mutableStateOf(snapshot()) }
     LaunchedEffect(lifecycle, keyboard, selected) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -80,12 +89,10 @@ internal fun InfoScreen(
                 if (!notesOn) {
                     ToggleHelp("알림을 켜 두면 업데이트가 준비됐을 때와 업데이트 뒤에 접근성이 다시 연결되지 않았을 때 알려 드려요.")
                     OutlinedButton(onClick = {
-                        // Android stops showing the question after it was declined.
-                        if (Build.VERSION.SDK_INT >= 33 && !asked) {
-                            asked = true
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            couldExplain = canExplain()
                             ask.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        } else context.open(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName), "알림 설정 화면을 열 수 없어요.")
+                        } else openNotes()
                     }, modifier = Modifier.padding(start = 18.dp, bottom = 8.dp)) { Text("알림 켜기") }
                 }
             }
