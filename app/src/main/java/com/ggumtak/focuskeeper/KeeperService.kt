@@ -624,6 +624,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val key = current
         val onBox = !touch.moved && key != null && gate.state == KeyboardGate.State.HELD &&
             available(key) && boxAt(key, touch.x, touch.y) { _, field -> aim(key, field) }
+        val from = messageBox?.second?.bounds
         val time = touch.duration.coerceIn(40L, 3_000L)
         lowerLayer(time)
         val path = Path().apply {
@@ -637,7 +638,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (onBox && key != null && stamp == revision.get() && gate.state == KeyboardGate.State.HELD) {
                 cycle.typing()
                 if (!raiseKeyboard()) return@guarded
-                if (!touch.long) worker.postDelayed({ guarded { nudge(key, touch) } }, 250L)
+                if (!touch.long) worker.postDelayed({ guarded { nudge(key, touch, from) } }, 250L)
             }
         }
         val callback = object : GestureResultCallback() {
@@ -648,17 +649,31 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     }
 
     /** Some apps drop a request made before the keyboard was allowed, so ask again. Web pages
-     * answer only a real tap. By then nothing has come up, so it cannot land on a key. */
-    private fun nudge(key: WindowKey, touch: BoxTouch, last: Boolean = false) {
+     * answer only a real tap. By then nothing has come up, so it cannot land on a key. A thin bar
+     * may have moved the box since the touch, so follow it from where it was. */
+    private fun nudge(key: WindowKey, touch: BoxTouch, from: BoxBounds?, last: Boolean = false) {
         if (!gate.rising(now()) || showing() || !available(key)) return
-        val x = touch.x.toInt()
-        val y = touch.y.toInt()
-        boxAt(key, touch.x, touch.y) { node, field ->
+        if (!last) worker.postDelayed({ guarded { nudge(key, touch, from, last = true) } }, 450L)
+        fun ask(node: AccessibilityNodeInfo, field: Field) {
             if (!last) {
                 node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                worker.postDelayed({ guarded { nudge(key, touch, last = true) } }, 450L)
-            } else if (field.strong && stillForeground(key, BoxBounds(x, y, x + 1, y + 1))) tap(touch.x, touch.y)
+                return
+            }
+            val x = touch.x.toInt().coerceIn(field.left, field.right - 1)
+            val y = (touch.y.toInt() + field.top - (from?.top ?: field.top)).coerceIn(field.top, field.bottom - 1)
+            if (field.strong && stillForeground(key, BoxBounds(x, y, x + 1, y + 1))) tap(x.toFloat(), y.toFloat())
         }
+        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        try {
+            if (node != null && key.owns(node) && node.refresh() && node.inputCandidate()) {
+                val field = node.field()
+                if (field.bounds.valid && !field.search && !field.password) ask(node, field)
+                return
+            }
+        } finally {
+            node?.release()
+        }
+        boxAt(key, touch.x, touch.y, ::ask)
     }
 
     private fun stillForeground(key: WindowKey, path: BoxBounds? = null): Boolean {
