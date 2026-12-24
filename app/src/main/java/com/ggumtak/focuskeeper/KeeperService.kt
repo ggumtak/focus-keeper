@@ -472,14 +472,16 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         watch()
     }
 
-    private fun showing(): Boolean {
+    private fun keyboardHeight(): Int {
         val bounds = Rect()
-        val least = screenBounds().height / 6 // Beside a physical keyboard some leave only a thin bar.
-        return windows.orEmpty().any {
+        return windows.orEmpty().filter { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }.maxOfOrNull {
             it.getBoundsInScreen(bounds)
-            it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD && bounds.height() >= least
-        }
+            bounds.height()
+        } ?: 0
     }
+
+    /** Beside a physical keyboard some leave only a thin bar, which does not count. */
+    private fun showing() = keyboardHeight() >= screenBounds().height / 6
 
     /** Android undoes this by itself if the service disconnects or dies. */
     private fun raiseKeyboard(): Boolean {
@@ -651,11 +653,21 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     /** Some apps drop a request made before the keyboard was allowed, so ask again. Web pages
      * answer only a real tap. By then nothing has come up, so it cannot land on a key. A thin bar
      * may have moved the box since the touch, so follow it from where it was. */
-    private fun nudge(key: WindowKey, touch: BoxTouch, from: BoxBounds?, last: Boolean = false) {
+    private fun nudge(key: WindowKey, touch: BoxTouch, from: BoxBounds?, step: Int = 0) {
         if (!gate.rising(now()) || showing() || !available(key)) return
-        if (!last) worker.postDelayed({ guarded { nudge(key, touch, from, last = true) } }, 450L)
+        if (step < 3) worker.postDelayed({ guarded { nudge(key, touch, from, step + 1) } }, 450L)
+        if (step > 0 && keyboardHeight() > 0) {
+            // Gboard settled on its thin bar before it was allowed more. Repeating the change
+            // while it is visible makes it look again.
+            if (step != 2 && !typing()) {
+                softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+                softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
+            }
+            return
+        }
+        if (step > 1) return
         fun ask(node: AccessibilityNodeInfo, field: Field) {
-            if (!last) {
+            if (step == 0) {
                 node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 return
             }
