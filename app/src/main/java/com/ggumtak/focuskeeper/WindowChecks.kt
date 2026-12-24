@@ -1,12 +1,28 @@
 package com.ggumtak.focuskeeper
 
 import android.accessibilityservice.AccessibilityService
+import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.Region
 import android.os.Build
 import android.text.InputType
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+
+/** Before Android 15 displayMetrics leaves out the system bars, although boxes near the bottom
+ * are measured on the whole screen. */
+@Suppress("DEPRECATION")
+internal fun AccessibilityService.screenBounds(): BoxBounds {
+    val manager = requireNotNull(getSystemService(WindowManager::class.java))
+    if (Build.VERSION.SDK_INT >= 30) {
+        val bounds = manager.maximumWindowMetrics.bounds
+        return BoxBounds(0, 0, bounds.width(), bounds.height())
+    }
+    val size = Point()
+    manager.defaultDisplay.getRealSize(size)
+    return BoxBounds(0, 0, size.x, size.y)
+}
 
 @Suppress("DEPRECATION")
 internal fun AccessibilityNodeInfo.release() {
@@ -149,8 +165,8 @@ internal fun AccessibilityService.resolveWindow(
                 BoxBounds(rect.left, rect.top, rect.right, rect.bottom), pkg, window.isInPictureInPictureMode,
             )
         }
-        val metrics = resources.displayMetrics
-        val policy = WindowPolicy(metrics.widthPixels, metrics.heightPixels, (64 * metrics.density).toInt())
+        val screen = screenBounds()
+        val policy = WindowPolicy(screen.width, screen.height, (64 * resources.displayMetrics.density).toInt())
         val decision = policy.resolve(selected, surfaces, fallback, hint, locked) {
             roots[it.id]?.hasPopupEditor() == true
         }

@@ -34,7 +34,7 @@ internal class ChatActions(
 ) {
     private val metrics = service.resources.displayMetrics
     private val unit = (48 * metrics.density).toInt().coerceAtLeast(1)
-    private val screen = BoxBounds(0, 0, metrics.widthPixels, metrics.heightPixels)
+    private val screen = service.screenBounds()
     private val children = mutableListOf<AccessibilityNodeInfo>()
     private val inputs = mutableListOf<AccessibilityNodeInfo>()
     private val avoid = mutableListOf<AccessibilityNodeInfo>()

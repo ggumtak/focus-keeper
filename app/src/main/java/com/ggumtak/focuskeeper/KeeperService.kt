@@ -77,7 +77,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val memory = linkedMapOf<WindowKey, Field>()
     // A restarted app gets a new window ID. Never holds search or password boxes.
     private val appMemory = mutableMapOf<String, Field>()
-    private var earlierShowMode: Int? = null
+    @Volatile private var earlierShowMode: Int? = null
     private var misses = 0
     private val gate = KeyboardGate()
     private val layer = TouchLayer(this, ::touched)
@@ -132,7 +132,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             protect("설정 감지") { settings.registerOnSharedPreferenceChangeListener(listener) }
             protect("키보드 감지") { input.registerInputDeviceListener(this, mainHandler) }
         }
-        worker.post { protect("화면 키보드") { clearStaleShowMode() } }
+        // Not on the worker: configure() below would drop it.
+        protect("화면 키보드") { clearStaleShowMode() }
         configure()
     }
 
@@ -475,7 +476,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     private fun placeLayer(key: WindowKey) = protect("터치 감지") {
         val box = messageBox?.takeIf { it.first == key }?.second?.bounds
-            ?.clip(BoxBounds(0, 0, resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels))
+            ?.clip(screenBounds())
         if (gate.state != KeyboardGate.State.HELD || box?.valid != true) return@protect removeLayer()
         if (now() >= layerRest) layer.place(box)
         Diagnostics.watchingTouch = layer.placed
@@ -826,7 +827,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             pendingVerification = null
 
             val previous = memory[key] ?: appMemory[key.app]
-            val choice = FocusPolicy.choose(scan.fields, previous, front.width, resources.displayMetrics.heightPixels)
+            val choice = FocusPolicy.choose(scan.fields, previous, front.width, screenBounds().height)
             Diagnostics.scanned(scan.report(key.app, previous, choice))
             if (choice == null) {
                 messageBox = null
@@ -841,10 +842,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (scan.checkFocus()) return foundFocus(key, scan.remembered)
             val parent = if (cycle.needsParent(field) && node.strongInput()) node.inputParent(key, field) else null
             try {
-                val metrics = resources.displayMetrics
                 val canTap = node.strongInput() && !node.isPassword && scan.clearCenter(field) &&
-                    InputSafety.safeTap(field.bounds, BoxBounds(0, 0, metrics.widthPixels, metrics.heightPixels),
-                        (36 * metrics.density).toInt())
+                    InputSafety.safeTap(field.bounds, screenBounds(),
+                        (36 * resources.displayMetrics.density).toInt())
                 val action = cycle.nextAction(field, now(), parent != null, canTap)
                 if (action == null) {
                     Diagnostics.checked("재시도 대기")
