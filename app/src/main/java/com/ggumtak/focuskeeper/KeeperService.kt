@@ -607,10 +607,18 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (!dispatchGesture(gesture, callback, worker)) raise()
     }
 
-    /** Some apps drop a request made before the keyboard was allowed, so ask once more. No coordinates here. */
-    private fun nudge(key: WindowKey, touch: BoxTouch) {
+    /** Some apps drop a request made before the keyboard was allowed, so ask again. Web pages
+     * answer only a real tap. By then nothing has come up, so it cannot land on a key. */
+    private fun nudge(key: WindowKey, touch: BoxTouch, last: Boolean = false) {
         if (!gate.rising(now()) || showing() || !available(key)) return
-        boxAt(key, touch.x, touch.y) { node, _ -> node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+        val x = touch.x.toInt()
+        val y = touch.y.toInt()
+        boxAt(key, touch.x, touch.y) { node, field ->
+            if (!last) {
+                node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                worker.postDelayed({ guarded { nudge(key, touch, last = true) } }, 450L)
+            } else if (field.strong && stillForeground(key, BoxBounds(x, y, x + 1, y + 1))) tap(touch.x, touch.y)
+        }
     }
 
     private fun stillForeground(key: WindowKey, path: BoxBounds? = null): Boolean {
@@ -945,7 +953,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     Action.FOCUS -> node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                     Action.CLICK -> node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     Action.PARENT -> parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    Action.TAP -> tap(field)
+                    Action.TAP -> tap(field.left + field.width / 2f, field.bounds.centerY.toFloat())
                 }
                 // Check both the node and the actual input focus. The next pass also
                 // verifies asynchronous transitions before advancing the ladder.
@@ -964,10 +972,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         }
     }
 
-    private fun tap(field: Field) {
-        val path = Path().apply {
-            moveTo(field.left + field.width / 2f, field.bounds.centerY.toFloat())
-        }
+    private fun tap(x: Float, y: Float) {
+        val path = Path().apply { moveTo(x, y) }
         val tap = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, GESTURE_WAIT, 60L))
             .build()
