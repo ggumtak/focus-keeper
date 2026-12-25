@@ -731,15 +731,20 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         whenClear {
             layerRest = rest
             // Another app came up meanwhile. The touch was not meant for it.
-            if (frontApp() != app) return@whenClear lowerLayer()
+            val front = frontApp()
+            if (app != null && front != null && front != app) return@whenClear lowerLayer()
             lowerLayer(if (touch.finger) time else POINTER_REST)
             if (!dispatchGesture(gesture, callback, worker)) raise()
         }
     }
 
-    private fun frontApp(): String? {
-        val root = rootInActiveWindow ?: return null
-        return try { root.packageName?.toString() } finally { root.release() }
+    /** Null while Android cannot say. */
+    private fun frontApp(): String? = try {
+        rootInActiveWindow?.let { root ->
+            try { root.packageName?.toString() } finally { root.release() }
+        }
+    } catch (_: Exception) {
+        null
     }
 
     /** Some apps drop a request made before the keyboard was allowed, so ask again. Web pages

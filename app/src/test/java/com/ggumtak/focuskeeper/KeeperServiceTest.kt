@@ -281,7 +281,7 @@ class KeeperServiceTest {
     }
 
     @Test fun aTouchIsNotPassedOnToAnotherApp() {
-        for (other in listOf(true, false)) {
+        for (front in listOf("com.other", app, null)) {
             show(box())
             val rest = FocusShadow.shown
             FocusShadow.shown = {
@@ -290,10 +290,10 @@ class KeeperServiceTest {
             }
             val before = gestures
             call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
-            if (other) root.packageName = "com.other"
+            root.packageName = front
             FocusShadow.shown = rest
             later(1_000)
-            assertEquals(if (other) before else before + 1, gestures)
+            assertEquals(if (front == "com.other") before else before + 1, gestures)
         }
     }
 
