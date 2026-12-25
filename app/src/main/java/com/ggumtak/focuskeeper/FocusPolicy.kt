@@ -169,7 +169,7 @@ internal class FocusCycle {
     /** The whole window was read and never had a box. An app that keeps changing need not be read
      * again and again, but a new window or a key looks at once. */
     fun blank(now: Long) {
-        if (++blanks >= 3) restUntil = now + 4_000
+        if (++blanks >= 3) restUntil = now + 2_000
     }
 
     fun afterScroll(key: WindowKey, now: Long) {

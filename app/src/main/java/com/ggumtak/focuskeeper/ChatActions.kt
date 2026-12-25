@@ -279,7 +279,9 @@ internal class ChatActions(
         if (foreignFocus || inputs.count { it.isFocused } > 1) return skip(SendIssue.INPUT)
         val fields = inputs.map { it.field() }
         val focused = inputs.indexOfFirst { it.isFocused }.takeIf { it >= 0 }
-        val index = SendPolicy.input(fields, focused, prior?.field ?: previous) ?: return skip(SendIssue.INPUT)
+        val index = SendPolicy.input(fields, focused, prior?.field ?: previous)
+            // Usually it was sent: the page let go of the box, and it moved as the keyboard went down.
+            ?: return if (prior?.clickAccepted == true) SendResult("전송 누름 · 결과 확인 못 함") else skip(SendIssue.INPUT)
         val input = inputs[index]
         val field = fields[index]
         if (!input.refresh() || !input.usable() || !input.inputCandidate() || input.isPassword ||

@@ -30,6 +30,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowAccessibilityNodeInfo
 import org.robolectric.shadows.ShadowAccessibilityService
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
@@ -48,10 +49,15 @@ class FocusShadow : ShadowAccessibilityService() {
     }
 }
 
+@Implements(AccessibilityNodeInfo::class)
+class NodeShadow : ShadowAccessibilityNodeInfo() {
+    @Implementation fun findFocus(focus: Int): AccessibilityNodeInfo? = FocusShadow.focused?.let { AccessibilityNodeInfo.obtain(it) }
+}
+
 /** The service on a made-up screen: 411 x 891 dp, the chat box near the bottom. */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE) // Otherwise regions are always empty.
-@Config(sdk = [35], application = KeeperApp::class, shadows = [FocusShadow::class], qualifiers = "w411dp-h891dp")
+@Config(sdk = [35], application = KeeperApp::class, shadows = [FocusShadow::class, NodeShadow::class], qualifiers = "w411dp-h891dp")
 class KeeperServiceTest {
     private val app = "com.chat"
     private val key = WindowKey(app, -1)
@@ -272,6 +278,52 @@ class KeeperServiceTest {
             later(1_000)
             assertEquals(before + 1, gestures)
         }
+    }
+
+    @Test fun aTouchIsNotPassedOnToAnotherApp() {
+        for (other in listOf(true, false)) {
+            show(box())
+            val rest = FocusShadow.shown
+            FocusShadow.shown = {
+                rest() + window(9, AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY, boxRect, 4, null, false)
+                    .also { shadowOf(it).setTitle(TOUCH_LAYER) }
+            }
+            val before = gestures
+            call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
+            if (other) root.packageName = "com.other"
+            FocusShadow.shown = rest
+            later(1_000)
+            assertEquals(if (other) before else before + 1, gestures)
+        }
+    }
+
+    private fun send(focusAfter: Long?, type: Boolean = false): Pair<Int, String> {
+        var clicks = 0
+        fun chat(top: Int, focus: Boolean, words: String?) {
+            val go = button(Rect(320, top, 380, top + 60)).apply { contentDescription = "Send" }
+            shadowOf(go).setOnPerformActionListener { action, _ ->
+                if (action == AccessibilityNodeInfo.ACTION_CLICK) { clicks++; chat(700, false, null) }
+                true
+            }
+            val field = node(Rect(20, top, 310, top + 60), "android.widget.EditText", edit = true, focus = focus).apply { text = words }
+            show(node(Rect(20, 60, 380, 110), "android.widget.EditText", edit = true), field, go)
+            FocusShadow.focused = field.takeIf { focus }
+        }
+        chat(400, focusAfter == 0L, "hi")
+        get<MutableMap<*, *>>("memory").clear()
+        val ticket = Diagnostics.history.record(app, true, ShortcutKey.ENTER, KeyModifiers(true, false, false, false, false), true, false, "")
+        call("queueShortcut", key, Shortcut.SEND, ticket)
+        if (focusAfter != null && focusAfter > 0) { later(focusAfter); chat(400, true, "hi") }
+        if (type) get<java.util.concurrent.atomic.AtomicLong>("inputRevision").incrementAndGet()
+        later(3_000)
+        return clicks to Diagnostics.history.snapshot().first { it.id == ticket!!.id }.outcome
+    }
+
+    @Test fun aSendIsPressedOnceAndNotCalledFailedWhenTheBoxIsGone() {
+        assertEquals(1 to "전송 누름 · 결과 확인 못 함", send(0))
+        assertEquals(1, send(200).first)
+        assertEquals(0, send(200, type = true).first)
+        assertEquals(0, send(null).first)
     }
 
     @Test fun theLayerIsBackRightAfterASwipe() {

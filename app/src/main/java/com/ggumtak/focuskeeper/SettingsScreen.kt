@@ -301,8 +301,10 @@ internal fun SettingsScreen(
                         HorizontalDivider(Modifier.padding(horizontal = 18.dp))
                         PreferenceToggle("입력란을 터치할 때만 화면 키보드 열기", TOUCH_KEYBOARD) { touchOnly = it }
                         ToggleHelp("외부 키보드가 연결된 동안 선택한 앱에서 작동해요. 스크롤하거나 메시지를 보낼 때, 답장이 올 때는 화면 키보드가 올라오지 않아요.")
-                        if (touchOnly && androidShows != false) {
-                            ToggleHelp("이 기능을 쓰려면 휴대폰의 물리 키보드 설정에서 \"화면 키보드 표시\"를 꺼 주세요. 그러면 외부 키보드가 연결된 동안 다른 앱에서도 화면 키보드가 올라오지 않아요.")
+                        val turnOff = touchOnly && androidShows != false
+                        if (turnOff || !touchOnly && androidShows == false) {
+                            ToggleHelp(if (turnOff) "이 기능을 쓰려면 휴대폰의 물리 키보드 설정에서 \"화면 키보드 표시\"를 꺼 주세요. 그러면 외부 키보드가 연결된 동안 다른 앱에서도 화면 키보드가 올라오지 않아요."
+                                else "지금은 물리 키보드가 연결된 동안 화면 키보드가 열리지 않아요. 화면 키보드를 쓰려면 휴대폰의 물리 키보드 설정에서 \"화면 키보드 표시\"를 다시 켜 주세요.")
                             TextButton(onClick = {
                                 context.open(Intent(Settings.ACTION_HARD_KEYBOARD_SETTINGS), "물리 키보드 설정을 열 수 없어요. 휴대폰 설정에서 직접 열어 주세요.")
                             }, Modifier.padding(start = 6.dp, bottom = 8.dp)) { Text("물리 키보드 설정 열기") }
