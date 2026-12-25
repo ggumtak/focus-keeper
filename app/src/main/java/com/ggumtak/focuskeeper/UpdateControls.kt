@@ -51,9 +51,9 @@ internal fun UpdateControls(updater: Updater, allowUpdates: () -> Unit, compact:
                 Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("새 버전 있음  ${release?.tag.orEmpty()}", Modifier.weight(1f),
+                Text((if (state.ready) "새 버전 준비 완료  " else "새 버전 있음  ") + release?.tag.orEmpty(), Modifier.weight(1f),
                     style = MaterialTheme.typography.titleMedium)
-                Button(onClick = updater::start) { Text("업데이트") }
+                Button(onClick = updater::start) { Text(if (state.ready) "지금 설치" else "업데이트") }
             }
             val notes = release?.notes.orEmpty().ifBlank { "릴리스 설명이 없어요." }
             Text("변경 사항 · $notes", style = MaterialTheme.typography.bodySmall,

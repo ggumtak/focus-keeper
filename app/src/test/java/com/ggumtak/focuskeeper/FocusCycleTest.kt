@@ -115,6 +115,51 @@ class FocusCycleTest {
         assertEquals(Action.FOCUS, act(3400))
     }
 
+    @Test fun fingerScrollWithoutAKeyboardNeverTakesFocusBack() {
+        cycle.event(window, Change.CONTENT, 0)
+        cycle.moved(window, 100, raisesKeyboard = true)
+        assertNull(cycle.due)
+        for (time in 200L..20_000L step 300) cycle.event(window, Change.CONTENT, time)
+        cycle.event(window, Change.FOCUS, 20_100)
+        assertNull(cycle.due)
+        cycle.typing()
+        cycle.event(window, Change.KEY, 20_200)
+        assertEquals(Action.FOCUS, act(20_200))
+        cycle.moved(window, 21_000, raisesKeyboard = true)
+        cycle.event(window, Change.WINDOW, 22_000)
+        assertEquals(Action.FOCUS, act(22_400))
+    }
+
+    @Test fun checksWaitForTheChatToRestButStreamingCannotHoldThem() {
+        cycle.event(window, Change.CONTENT, 0)
+        cycle.moved(window, 300, raisesKeyboard = false)
+        cycle.event(window, Change.CONTENT, 310)
+        assertFalse(cycle.ready(799))
+        assertTrue(cycle.ready(800))
+        cycle.reset()
+        for (time in 1000L..2500L step 100) {
+            cycle.moved(window, time, raisesKeyboard = false)
+            cycle.event(window, Change.CONTENT, time)
+        }
+        assertEquals(Action.FOCUS, act(2500))
+    }
+
+    @Test fun noGestureLandsUnderAScrollingFinger() {
+        cycle.event(window, Change.WINDOW, 0)
+        act(400)
+        act(800)
+        act(1200)
+        cycle.moved(window, 1500, raisesKeyboard = false)
+        assertNull(act(2000 - 1))
+        assertEquals(Action.TAP, act(cycle.due!!))
+    }
+
+    @Test fun typingAfterAShortcutScrollRestoresFocusAtOnce() {
+        cycle.afterScroll(window, 1000)
+        cycle.event(window, Change.KEY, 1100)
+        assertEquals(Action.FOCUS, act(1100))
+    }
+
     @Test fun rollingLimitSurvivesWindowAndFocusResetsAndExpires() {
         val budget = AttemptBudget(3)
         for (time in listOf(0L, 1000L, 2000L)) {
@@ -139,5 +184,48 @@ class FocusCycleTest {
         assertFalse(InputSafety.safeTap(composer.copy(right = 180), screen, 60))
         assertFalse(InputSafety.safeTap(composer.copy(top = 1770, bottom = 1820), screen, 60))
         assertFalse(InputSafety.safeTap(screen, screen, 60))
+    }
+
+    @Test fun aRaisedKeyboardStaysUntilItIsClosed() {
+        val gate = KeyboardGate()
+        assertFalse(gate.closed(0, showing = false))
+        gate.hold()
+        assertFalse(gate.closed(0, showing = false))
+        gate.open(1000)
+        assertTrue(gate.rising(1100))
+        assertFalse(gate.closed(1100, showing = false))
+        assertFalse(gate.closed(1500, showing = true))
+        assertFalse(gate.closed(60_000, showing = true))
+        assertFalse(gate.closed(60_100, showing = false)) // One look may miss it.
+        assertFalse(gate.closed(60_300, showing = true))
+        assertFalse(gate.closed(60_600, showing = false))
+        assertTrue(gate.leaving)
+        assertTrue(gate.closed(61_000, showing = false))
+        gate.open(70_000)
+        assertFalse(gate.closed(71_900, showing = false))
+        assertFalse(gate.closed(72_000, showing = false))
+        assertTrue(gate.closed(72_400, showing = false))
+    }
+
+    @Test fun anAppWithoutABoxIsNotReadAgainAndAgain() {
+        fun blank(time: Long) {
+            assertTrue(cycle.ready(time))
+            cycle.blank(time)
+            cycle.recheck(time, missing = true)
+        }
+        cycle.event(window, Change.WINDOW, 0)
+        // The box of an app that is still opening is found as soon as before.
+        blank(400)
+        blank(1900)
+        cycle.event(window, Change.CONTENT, 2_000)
+        blank(cycle.due!!.also { assertEquals(2_400, it) })
+        cycle.event(window, Change.CONTENT, 2_500)
+        cycle.event(window, Change.CONTENT, 3_000)
+        assertEquals(4_400L, cycle.due)
+        cycle.event(window, Change.KEY, 5_100)
+        assertTrue(cycle.ready(5_100))
+        blank(5_100)
+        cycle.event(window, Change.CONTENT, 5_200)
+        assertTrue(cycle.ready(6_600))
     }
 }

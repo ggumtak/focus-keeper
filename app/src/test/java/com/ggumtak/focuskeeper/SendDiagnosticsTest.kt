@@ -23,17 +23,22 @@ class SendDiagnosticsTest {
         assertEquals("?", SendDiagnostics.className("Free text\nsecond line"))
         assertEquals("?", SendDiagnostics.className("a".repeat(500)))
         val target = SendTarget(SendMatch.ID, BoxBounds(1, 2, 3, 4), "Private text", "tag")
-        assertEquals("ID ? [1,2][3,4]", target.summary())
+        assertEquals("ID ? #웹·태그 [1,2][3,4]", target.summary())
     }
 
     @Test fun compactRowsNeverIncludeThePackageOrFreeFormTestTags() {
         val bounds = BoxBounds(820, 2100, 955, 2240)
-        val row = SendDiagnostics.control("android.widget.ImageButton", "chat.pkg:id/submit_prompt",
+        val row = SendDiagnostics.control("android.widget.ImageButton", "chat.pkg:id/submit_prompt", "chat.pkg",
             "Private description", bounds, false)
         assertEquals("ImageButton #submit_prompt 설명 있음 [820,2100][955,2240] enabled=0", row)
-        val other = SendDiagnostics.control("android.view.View", "Private test tag", "Send", bounds, true)
+        val other = SendDiagnostics.control("android.view.View", "Private test tag", "chat.pkg", "Send", bounds, true)
         assertFalse(other.contains("Private"))
         assertTrue(other.contains("Send"))
+        for (id in listOf("something:id/John_Smith", "x.chat.pkg:id/John_Smith", "chat.pkg.x:id/John_Smith", ":id/John_Smith"))
+            assertEquals("웹·태그", SendDiagnostics.idName(id, "chat.pkg"))
+        assertEquals("웹·태그", SendDiagnostics.idName(":id/John_Smith", ""))
+        assertEquals("웹·태그", SendDiagnostics.idName("chat.pkg:id/send", null))
+        assertEquals("-", SendDiagnostics.idName("chat.pkg:id/chat with John", "chat.pkg"))
         assertEquals(12, SendDiagnostics.nearby(generateSequence { row }).lines().size)
     }
 

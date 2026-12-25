@@ -26,6 +26,10 @@ internal fun restoredPhase(due: Boolean, newer: Release?, confirmedCode: Int, in
     else -> Phase.IDLE
 }
 
+/** Android answers "no" at once, showing nothing, when it has stopped asking. */
+internal fun notAsked(granted: Boolean, couldExplain: Boolean, canExplain: Boolean) =
+    !granted && !couldExplain && !canExplain
+
 internal fun hasStagingSpace(usable: Long, bytes: Long) = usable >= bytes
 
 internal fun shortNotes(body: String): String {
@@ -65,6 +69,10 @@ internal enum class UpdateProblem(val message: String) {
     CANCELLED("업데이트 설치를 취소했어요."),
     BLOCKED("Android에서 설치를 차단했어요. 기기 설정을 확인해 주세요."),
     INSTALL("업데이트를 설치하지 못했어요."),
+    ;
+
+    /** The downloaded file itself is wrong, so downloading it again cannot help. */
+    val broken get() = this in setOf(CHECKSUM, PACKAGE, VERSION, SIGNER, INVALID)
 }
 
 internal class UpdateFailure(val problem: UpdateProblem) : Exception()
@@ -95,17 +103,19 @@ internal data class UpdateState(
     val percent: Int = 0,
     val problem: UpdateProblem? = null,
     val session: Int? = null,
+    /** The file is here and was verified once. It is verified again before installing. */
+    val ready: Boolean = false,
 ) {
-    fun checked(newer: Release?): UpdateState = when {
+    fun checked(newer: Release?, ready: Boolean = false): UpdateState = when {
         phase != Phase.QUIET && phase != Phase.CHECKING -> this
-        newer != null -> UpdateState(Phase.AVAILABLE, newer)
+        newer != null -> UpdateState(Phase.AVAILABLE, newer, ready = ready)
         else -> UpdateState(Phase.CURRENT)
     }
 
     fun start(): UpdateState = when {
         phase !in setOf(Phase.AVAILABLE, Phase.ERROR, Phase.PAUSED) -> this
         release == null || problem == UpdateProblem.SIGNER -> UpdateState(Phase.CHECKING)
-        problem == UpdateProblem.PERMISSION -> UpdateState(Phase.VERIFYING, release)
+        ready || problem == UpdateProblem.PERMISSION -> UpdateState(Phase.VERIFYING, release)
         else -> UpdateState(Phase.DOWNLOADING, release)
     }
 
@@ -119,13 +129,19 @@ internal data class UpdateState(
         UpdateState(Phase.VERIFYING, release) else this
 
     fun verified(allowed: Boolean) = if (phase == Phase.VERIFYING)
-        copy(phase = if (allowed) Phase.INSTALLING else Phase.PERMISSION) else this
+        copy(phase = if (allowed) Phase.INSTALLING else Phase.PERMISSION, ready = true) else this
+
+    fun postpone() = UpdateState(if (release == null) Phase.IDLE else Phase.AVAILABLE, release, ready = ready)
+
+    /** Coming back to the screen looks for a newer release, unless a failed one still waits for an answer. */
+    val rechecks get() = phase == Phase.IDLE || phase == Phase.CURRENT || phase == Phase.AVAILABLE ||
+        phase == Phase.SUCCESS || phase == Phase.ERROR && release == null
 
     fun openSettings() = if (phase == Phase.PERMISSION) copy(phase = Phase.SETTINGS) else this
 
     fun returned(allowed: Boolean) = when {
         phase != Phase.SETTINGS -> this
-        allowed -> copy(phase = Phase.VERIFYING)
+        allowed -> copy(phase = Phase.VERIFYING, ready = false)
         else -> failed(UpdateProblem.PERMISSION)
     }
 
@@ -136,8 +152,8 @@ internal data class UpdateState(
     }
 
     fun failed(error: UpdateProblem) = when (phase) {
-        Phase.QUIET -> UpdateState(if (release == null) Phase.IDLE else Phase.AVAILABLE, release)
+        Phase.QUIET -> UpdateState(if (release == null) Phase.IDLE else Phase.AVAILABLE, release, ready = ready)
         Phase.CHECKING -> UpdateState(Phase.ERROR, problem = error)
-        else -> UpdateState(Phase.ERROR, release, problem = error)
+        else -> UpdateState(Phase.ERROR, release, problem = error, ready = ready && !error.broken)
     }
 }

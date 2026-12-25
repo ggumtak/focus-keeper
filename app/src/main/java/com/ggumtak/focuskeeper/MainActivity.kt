@@ -155,6 +155,12 @@ class MainActivity : ComponentActivity() {
         updater.visible()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // The update notification may arrive over this already visible screen.
+        updater.visible()
+    }
+
     override fun onStop() {
         if (!isChangingConfigurations) updater.hidden()
         super.onStop()
@@ -281,7 +287,7 @@ class MainActivity : ComponentActivity() {
                     if (info) {
                         val selected = settings.selected(apps?.any { it.defaultSelected } == true)
                         InfoScreen(lifecycle, keyboard, apps?.count { it.id in selected } ?: selected.size, updater, ::allowUpdates)
-                    } else SettingsScreen(enabled || Diagnostics.connected, keyboard, apps, listState, search, updater, ::allowUpdates) { search = it }
+                    } else SettingsScreen(enabled || Diagnostics.connected, keyboard, apps, listState, search, updater, ::allowUpdates, refreshId) { search = it }
                 }
             }
         }

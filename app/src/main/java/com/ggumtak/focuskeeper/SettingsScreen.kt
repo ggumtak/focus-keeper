@@ -91,14 +91,24 @@ private fun ToggleRow(
 }
 
 @Composable
-private fun PreferenceToggle(label: String, setting: String, changed: (Boolean) -> Unit = {}) {
-    val prefs = LocalContext.current.settings
+internal fun PreferenceToggle(
+    label: String, setting: String, prefs: SharedPreferences = LocalContext.current.settings,
+    changed: (Boolean) -> Unit = {},
+) {
     var checked by remember(setting) { mutableStateOf(prefs.getBoolean(setting, true)) }
     ToggleRow(label, checked) { value ->
         checked = value
-        changed(value)
         prefs.edit { putBoolean(setting, value) }
+        changed(value)
     }
+}
+
+@Composable
+internal fun ToggleHelp(text: String) {
+    Text(
+        text, Modifier.padding(start = 18.dp, end = 18.dp, bottom = 14.dp),
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable
@@ -262,9 +272,13 @@ internal fun SettingsScreen(
     search: String,
     updater: Updater,
     allowUpdates: () -> Unit,
+    resumed: Int,
     onSearch: (String) -> Unit,
 ) {
-    val prefs = LocalContext.current.settings
+    val context = LocalContext.current
+    val prefs = context.settings
+    var touchOnly by remember(prefs) { mutableStateOf(prefs.getBoolean(TOUCH_KEYBOARD, true)) }
+    val androidShows = remember(resumed) { context.keyboardShownByAndroid() }
     var master by remember(prefs) { mutableStateOf(prefs.getBoolean(MASTER, true)) }
     var only by remember(prefs) { mutableStateOf(prefs.getBoolean(KEYBOARD, true)) }
     val choices = remember(apps, prefs) { AppChoices(apps.orEmpty(), prefs) }
@@ -283,6 +297,22 @@ internal fun SettingsScreen(
                     PreferenceToggle("포커스 키퍼 사용", MASTER) { master = it }
                     HorizontalDivider(Modifier.padding(horizontal = 18.dp))
                     PreferenceToggle("블루투스/외부 키보드가 연결돼 있을 때만", KEYBOARD) { only = it }
+                    if (touchKeyboardSupported) {
+                        HorizontalDivider(Modifier.padding(horizontal = 18.dp))
+                        PreferenceToggle("입력란을 터치할 때만 화면 키보드 열기", TOUCH_KEYBOARD) { touchOnly = it }
+                        ToggleHelp("외부 키보드가 연결된 동안 선택한 앱에서 작동해요. 스크롤하거나 메시지를 보낼 때, 답장이 올 때는 화면 키보드가 올라오지 않아요.")
+                        val turnOff = touchOnly && androidShows != false
+                        if (turnOff || !touchOnly && androidShows == false) {
+                            ToggleHelp(if (turnOff) "이 기능을 쓰려면 휴대폰의 물리 키보드 설정에서 \"화면 키보드 표시\"를 꺼 주세요. 그러면 외부 키보드가 연결된 동안 다른 앱에서도 화면 키보드가 올라오지 않아요."
+                                else "지금은 물리 키보드가 연결된 동안 화면 키보드가 열리지 않아요. 화면 키보드를 쓰려면 휴대폰의 물리 키보드 설정에서 \"화면 키보드 표시\"를 다시 켜 주세요.")
+                            TextButton(onClick = {
+                                context.open(Intent(Settings.ACTION_HARD_KEYBOARD_SETTINGS), "물리 키보드 설정을 열 수 없어요. 휴대폰 설정에서 직접 열어 주세요.")
+                            }, Modifier.padding(start = 6.dp, bottom = 8.dp)) { Text("물리 키보드 설정 열기") }
+                        }
+                        if (touchOnly && Diagnostics.keyboardRefused) {
+                            ToggleHelp("마지막 터치 때 안드로이드가 화면 키보드 열기를 허용하지 않았어요. 다른 접근성 서비스가 화면 키보드를 제어하고 있을 수 있으니, 이런 일이 계속되면 접근성 설정에서 포커스 키퍼를 껐다가 다시 켜 보세요.")
+                        }
+                    }
                 }
             }
         }

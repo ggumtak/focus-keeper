@@ -1,12 +1,28 @@
 package com.ggumtak.focuskeeper
 
 import android.accessibilityservice.AccessibilityService
+import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.Region
 import android.os.Build
 import android.text.InputType
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+
+/** Before Android 15 displayMetrics leaves out the system bars, although boxes near the bottom
+ * are measured on the whole screen. */
+@Suppress("DEPRECATION")
+internal fun AccessibilityService.screenBounds(): BoxBounds {
+    val manager = requireNotNull(getSystemService(WindowManager::class.java))
+    if (Build.VERSION.SDK_INT >= 30) {
+        val bounds = manager.maximumWindowMetrics.bounds
+        return BoxBounds(0, 0, bounds.width(), bounds.height())
+    }
+    val size = Point()
+    manager.defaultDisplay.getRealSize(size)
+    return BoxBounds(0, 0, size.x, size.y)
+}
 
 @Suppress("DEPRECATION")
 internal fun AccessibilityNodeInfo.release() {
@@ -35,9 +51,13 @@ private val textClasses = setOf(
 internal fun AccessibilityNodeInfo.field(): Field {
     val rect = Rect()
     getBoundsInScreen(rect)
+    val editable = inputCandidate()
     return Field(
         viewIdResourceName, rect.left, rect.top, rect.right, rect.bottom,
-        inputCandidate(), isVisibleToUser, isEnabled, isFocusable,
+        editable, isVisibleToUser, isEnabled, isFocusable,
+        className?.toString(), editable && strongInput(), isPassword,
+        editable && FocusPolicy.searchBox(viewIdResourceName, className, hintText),
+        packageName?.toString(),
     )
 }
 
@@ -116,7 +136,9 @@ internal fun AccessibilityService.resolveWindow(
     observed: ((String?, Boolean) -> Unit)? = null,
     onBlocked: ((String) -> Unit)? = null,
 ): Foreground? {
-    val list = windows.orEmpty()
+    val (own, list) = windows.orEmpty().partition {
+        it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && it.title?.toString() == TOUCH_LAYER
+    }
     val roots = mutableMapOf<Int, AccessibilityNodeInfo?>()
     var retained: AccessibilityNodeInfo? = null
     try {
@@ -144,8 +166,8 @@ internal fun AccessibilityService.resolveWindow(
                 BoxBounds(rect.left, rect.top, rect.right, rect.bottom), pkg, window.isInPictureInPictureMode,
             )
         }
-        val metrics = resources.displayMetrics
-        val policy = WindowPolicy(metrics.widthPixels, metrics.heightPixels, (64 * metrics.density).toInt())
+        val screen = screenBounds()
+        val policy = WindowPolicy(screen.width, screen.height, (64 * resources.displayMetrics.density).toInt())
         val decision = policy.resolve(selected, surfaces, fallback, hint, locked) {
             roots[it.id]?.hasPopupEditor() == true
         }
@@ -184,7 +206,7 @@ internal fun AccessibilityService.resolveWindow(
         }
     } finally {
         roots.values.forEach { if (it !== retained) it?.release() }
-        list.forEach {
+        (own + list).forEach {
             try { it.recycle() } catch (error: IllegalStateException) {
                 Diagnostics.failure("창 해제", error)
             }
@@ -217,109 +239,19 @@ internal fun AccessibilityNodeInfo.inputParent(key: WindowKey, field: Field): Ac
     return null
 }
 
-/** The caller owns the root. Keep candidates only until this pass ends. */
-internal class InputScan(private val key: WindowKey, private val current: () -> Boolean) {
-    private val candidates = mutableListOf<Pair<Field, AccessibilityNodeInfo>>()
-    private val controls = mutableListOf<BoxBounds>()
-    private var remaining = 600
-    var complete = true
-        private set
-    var textFocused = false
-        private set
-    var remembered: Field? = null
-        private set
-
-    fun checkFocus(root: AccessibilityNodeInfo): Boolean {
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
-        try {
-            if (focused.refresh() && focused.isFocused) observe(focused)
-            return textFocused
-        } finally {
-            if (focused !== root) focused.release()
-        }
-    }
-
-    private fun describe(node: AccessibilityNodeInfo): String {
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        return "${SendDiagnostics.className(node.className)} [${rect.left},${rect.top}][${rect.right},${rect.bottom}]"
-    }
-
-    fun report(picked: AccessibilityNodeInfo?) {
-        val count = "${candidates.size}개" + if (complete) "" else " 이상 (탐색 미완료)"
-        Diagnostics.searched("후보 $count · 선택 " + (picked?.let(::describe) ?: "없음"))
-    }
-
-    private fun observe(node: AccessibilityNodeInfo) {
-        if (node.acceptsText()) {
-            textFocused = true
-            if (node.inputCandidate() && key.owns(node)) {
-                remembered = node.field()
-                val seen = candidates.size + if (candidates.any { it.second == node }) 0 else 1
-                Diagnostics.searched("후보 ${seen}개 확인 · 포커스 유지 " + describe(node))
-            } else Diagnostics.searched("다른 입력란에 포커스 · 선택 없음")
-        }
-    }
-
-    fun visit(node: AccessibilityNodeInfo, depth: Int = 0) {
-        if (node.isFocused && node.refresh() && node.isFocused) observe(node)
-        if (textFocused) return
-        if (depth > 60 || !current()) {
-            complete = false
-            return
-        }
-        if (node.inputCandidate() && key.owns(node)) {
-            if (node.isEnabled && node.isVisibleToUser || node.refresh()) {
-                candidates.add(node.field() to node)
-            }
-        } else if (node.isClickable && node.isVisibleToUser) {
-            controls.add(node.field().bounds)
-        }
-        // Bottom composers are usually late siblings. A disappearing streaming child
-        // must not discard a valid input in a different subtree.
-        for (i in node.childCount - 1 downTo 0) {
-            if (textFocused) return
-            if (--remaining < 0 || !current()) {
-                complete = false
-                return
-            }
-            val child = node.getChild(i)
-            if (child == null) {
-                complete = false
-                continue
-            }
-            val firstNew = candidates.size
-            try {
-                visit(child, depth + 1)
-            } finally {
-                if (candidates.getOrNull(firstNew)?.second !== child) child.release()
-            }
-        }
-    }
-
-    fun best(previous: Field?, width: Int): AccessibilityNodeInfo? {
-        if (textFocused) return null
-        val field = FocusPolicy.pick(candidates.map { it.first }, previous, width) ?: return null
-        return candidates.first { it.first === field }.second
-    }
-
-    fun missingReason(): String = when {
-        candidates.any { it.first.visible && !it.first.enabled } -> "입력칸 비활성"
-        !complete -> "화면 탐색 미완료"
-        else -> "입력칸 없음"
-    }
-
-    fun clearCenter(field: Field): Boolean {
-        val x = field.left + field.width / 2
-        val y = field.bounds.centerY
-        return complete && controls.none {
-            x in it.left..it.right && y in it.top..it.bottom &&
-                (it.left > field.left || it.top > field.top || it.right < field.right || it.bottom < field.bottom)
-        }
-    }
-
-    fun release(root: AccessibilityNodeInfo) {
-        candidates.forEach { if (it.second !== root) it.second.release() }
-        candidates.clear()
-    }
+internal class AndroidTree(private val key: WindowKey) : NodeTree<AccessibilityNodeInfo> {
+    override fun childCount(node: AccessibilityNodeInfo) = node.childCount
+    override fun child(node: AccessibilityNodeInfo, index: Int): AccessibilityNodeInfo? = node.getChild(index)
+    override fun findFocus(root: AccessibilityNodeInfo): AccessibilityNodeInfo? =
+        root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+    override fun refresh(node: AccessibilityNodeInfo) = node.refresh()
+    override fun focused(node: AccessibilityNodeInfo) = node.isFocused
+    override fun visible(node: AccessibilityNodeInfo) = node.isVisibleToUser
+    override fun drawingOrder(node: AccessibilityNodeInfo) = node.drawingOrder
+    override fun clickable(node: AccessibilityNodeInfo) = node.isClickable || node.isLongClickable
+    override fun scrollable(node: AccessibilityNodeInfo) = node.isScrollable
+    override fun acceptsText(node: AccessibilityNodeInfo) = node.acceptsText()
+    override fun candidate(node: AccessibilityNodeInfo) = node.inputCandidate() && key.owns(node)
+    override fun field(node: AccessibilityNodeInfo) = node.field()
+    override fun release(node: AccessibilityNodeInfo) = node.release()
 }

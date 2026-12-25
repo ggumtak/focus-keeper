@@ -86,8 +86,9 @@ internal data class SendChoice(val index: Int, val method: SendMatch)
 
 internal data class SendTarget(
     val method: SendMatch, val box: BoxBounds, val type: String, val viewId: String? = null,
+    val pkg: String? = null,
 ) {
-    fun summary() = "${method.label} ${SendDiagnostics.className(type)} [${box.left},${box.top}][${box.right},${box.bottom}]"
+    fun summary() = "${method.label} ${SendDiagnostics.className(type)} #${SendDiagnostics.idName(viewId, pkg)} [${box.left},${box.top}][${box.right},${box.bottom}]"
 }
 
 internal data class SendAttempt(

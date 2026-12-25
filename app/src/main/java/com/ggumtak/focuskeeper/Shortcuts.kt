@@ -51,8 +51,9 @@ internal data class ShortcutSettings(
     val send: Boolean = true,
     val ctrl: Boolean = false,
 ) {
-    fun shouldFilter(hasEnabledApps: Boolean, keyboardOnly: Boolean, attached: Boolean) =
-        hasEnabledApps && (scroll || send) && (!keyboardOnly || attached)
+    /** The touch feature needs to know that something is being typed, never what. */
+    fun shouldFilter(hasEnabledApps: Boolean, keyboardOnly: Boolean, attached: Boolean, touch: Boolean) =
+        hasEnabledApps && (scroll || send || touch && attached) && (!keyboardOnly || attached)
 
     fun match(key: ShortcutKey, modifiers: Modifiers): Shortcut? {
         if (key.enter) {

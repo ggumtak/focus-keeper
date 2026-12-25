@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 
@@ -28,11 +29,12 @@ internal class ChatActions(
     private val key: WindowKey,
     private val root: AccessibilityNodeInfo,
     private val current: () -> Boolean,
+    private val clearWay: () -> Unit,
     private val available: (BoxBounds?) -> Boolean,
 ) {
     private val metrics = service.resources.displayMetrics
     private val unit = (48 * metrics.density).toInt().coerceAtLeast(1)
-    private val screen = BoxBounds(0, 0, metrics.widthPixels, metrics.heightPixels)
+    private val screen = service.screenBounds()
     private val children = mutableListOf<AccessibilityNodeInfo>()
     private val inputs = mutableListOf<AccessibilityNodeInfo>()
     private val avoid = mutableListOf<AccessibilityNodeInfo>()
@@ -46,11 +48,17 @@ internal class ChatActions(
     private val buttons = mutableListOf<Control>()
     private var foreignFocus = false
     private var complete = true
+    private var screenComplete = false
+    private var scanEnd = 0L
     private var composer: BoxBounds? = null
     private val frames = mutableListOf<BoxBounds>()
     private val containers = mutableMapOf<Field, BoxBounds?>()
+    private class Later(val node: AccessibilityNodeInfo, val button: Control?, val depth: Int, val frames: List<BoxBounds>)
+    private val lists = ArrayDeque<Later>()
+    private val hidden = ArrayDeque<Later>()
 
     fun scan(sending: Boolean): Boolean {
+        scanEnd = SystemClock.uptimeMillis() + if (sending) 1_200 else 350
         if (sending) {
             val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             try {
@@ -61,11 +69,22 @@ internal class ChatActions(
             }
         }
         visit(root, sending, null, 0)
+        // Like InputScan: a long chat must not use up the limit before the message box.
+        while (current()) {
+            val part = lists.removeFirstOrNull() ?: run {
+                if (!screenComplete) screenComplete = complete
+                hidden.removeFirstOrNull()
+            } ?: break
+            frames.clear()
+            frames.addAll(part.frames)
+            visitChildren(part.node, sending, part.button, part.depth)
+        }
+        frames.clear()
         return current()
     }
 
     private fun visit(node: AccessibilityNodeInfo, sending: Boolean, ancestor: Control?, depth: Int) {
-        if (depth > 60 || !current()) {
+        if (depth > 120 || !current()) {
             complete = false
             ancestor?.incomplete = true
             return
@@ -100,10 +119,22 @@ internal class ChatActions(
             ancestor?.nested = true
             button = null
         }
+        val later = when {
+            depth == 0 -> null
+            !node.isVisibleToUser -> hidden
+            node.isScrollable && !editor -> lists
+            else -> null
+        }
+        if (later != null) later.addLast(Later(node, button, depth, frames.toList()))
+        else visitChildren(node, sending, button, depth)
+    }
+
+    private fun visitChildren(node: AccessibilityNodeInfo, sending: Boolean, button: Control?, depth: Int) {
+        val bounds = if (sending) node.box() else null
         // Visit the bottom bar first. A recycled message elsewhere in a long chat
         // must not discard an explicit send button in an intact composer.
         for (step in 0 until node.childCount) {
-            if (children.size >= 600 || !current()) {
+            if (children.size >= 1500 || SystemClock.uptimeMillis() > scanEnd || !current()) {
                 complete = false
                 button?.incomplete = true
                 return
@@ -139,7 +170,7 @@ internal class ChatActions(
 
     fun scroll(command: Shortcut, previous: Field?): Boolean {
         val fields = inputs.map { it.field() }
-        val input = focusedField() ?: FocusPolicy.pick(fields, previous, screen.width)
+        val input = focusedField() ?: FocusPolicy.pick(fields, previous, screen.width, screen.height)
         val targets = controls.map { ScrollTarget(it.box(), it.isScrollable, it.isVisibleToUser, it.isEnabled) }
         val index = ScrollPolicy.pick(targets, screen, input?.bounds) ?: return false
         val node = controls[index]
@@ -147,7 +178,7 @@ internal class ChatActions(
         val page = command == Shortcut.PAGE_DOWN || command == Shortcut.PAGE_UP
         val expected = targets[index].box
         fun fresh(gesture: Boolean) = node.refresh() && node.usable() && node.isScrollable &&
-            ScrollPolicy.validTarget(expected, node.box(), complete, gesture) && current()
+            ScrollPolicy.validTarget(expected, node.box(), screenComplete, gesture) && current()
         if (!validWindow() || !fresh(gesture = !page)) return false
         if (page) {
             val directional = if (down) AccessibilityAction.ACTION_SCROLL_DOWN else AccessibilityAction.ACTION_SCROLL_UP
@@ -160,7 +191,7 @@ internal class ChatActions(
             if (action != null && node.performAction(action.id)) return true
         }
 
-        if (!complete) return false
+        if (!screenComplete) return false
         val excluded = mutableListOf<BoxBounds>()
         for (field in avoid) {
             if (!field.refresh()) return false
@@ -220,7 +251,7 @@ internal class ChatActions(
             .sortedBy { (_, box) -> kotlin.math.abs(box.centerY - input.centerY) +
                 kotlin.math.abs(box.right - input.right) }
             .map { (node, box) -> SendDiagnostics.control(
-                node.className, node.viewIdResourceName, node.contentDescription, box, node.isEnabled,
+                node.className, node.viewIdResourceName, node.packageName, node.contentDescription, box, node.isEnabled,
             ) }
         return SendDiagnostics.nearby(nodes)
     }
@@ -248,7 +279,9 @@ internal class ChatActions(
         if (foreignFocus || inputs.count { it.isFocused } > 1) return skip(SendIssue.INPUT)
         val fields = inputs.map { it.field() }
         val focused = inputs.indexOfFirst { it.isFocused }.takeIf { it >= 0 }
-        val index = SendPolicy.input(fields, focused, prior?.field ?: previous) ?: return skip(SendIssue.INPUT)
+        val index = SendPolicy.input(fields, focused, prior?.field ?: previous)
+            // Usually it was sent: the page let go of the box, and it moved as the keyboard went down.
+            ?: return if (prior?.clickAccepted == true) SendResult("전송 누름 · 결과 확인 못 함") else skip(SendIssue.INPUT)
         val input = inputs[index]
         val field = fields[index]
         if (!input.refresh() || !input.usable() || !input.inputCandidate() || input.isPassword ||
@@ -284,7 +317,8 @@ internal class ChatActions(
         if (choice != null) {
             val (control, button) = candidates[choice.index]
             target = control.node
-            picked = SendTarget(choice.method, button.box, target.className?.toString() ?: "?", button.viewId)
+            picked = SendTarget(choice.method, button.box, target.className?.toString() ?: "?",
+                button.viewId, target.packageName?.toString())
             if (prior != null && !prior.canRetry(field, picked)) return skip(SendIssue.CHANGED, count)
         } else if (prior == null && SendPolicy.allowFallback(observed, complete) && imeSend(input)) {
             target = input
@@ -314,8 +348,9 @@ internal class ChatActions(
                 return skip(SendIssue.CHANGED, search)
             val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
             val tap = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L)).build()
+                .addStroke(GestureDescription.StrokeDescription(path, GESTURE_WAIT, 60L)).build()
             if (!validWindow(point) || !sameSession()) return skip(SendIssue.CHANGED, search)
+            clearWay()
             if (!service.dispatchGesture(tap, null, null)) return skip(SendIssue.REJECTED, search)
             return SendResult("클릭 미확인 · 탭 확인 중", search, prior.copy(tapped = true))
         }

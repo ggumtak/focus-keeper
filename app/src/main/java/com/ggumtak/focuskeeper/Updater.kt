@@ -1,7 +1,6 @@
 package com.ggumtak.focuskeeper
 
 import android.app.Application
-import android.content.Context
 import android.system.ErrnoException
 import android.system.OsConstants
 import androidx.compose.runtime.getValue
@@ -17,12 +16,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.io.IOException
 import java.net.UnknownHostException
 
 // Serialize cleanup and retries, even if the activity was closed during a blocking network read.
-private val updateLock = Mutex()
+internal val updateLock = Mutex()
 
 private fun Exception.problem(phase: Phase): UpdateProblem {
     if (this is UpdateFailure) return problem
@@ -43,9 +41,8 @@ private fun Exception.problem(phase: Phase): UpdateProblem {
 internal class Updater(private val app: Application) : AndroidViewModel(app) {
     var state by mutableStateOf(UpdateState())
         private set
-    // Separate preferences so update bookkeeping never reconfigures the accessibility service.
-    private val prefs by lazy { app.getSharedPreferences("updates", Context.MODE_PRIVATE) }
-    private val files by lazy { UpdateFiles(File(app.cacheDir, "updates")) }
+    private val prefs by lazy { app.updatePrefs }
+    private val files by lazy { app.updateFiles }
     private var task: Job? = null
 
     private fun runTask(block: suspend () -> Unit) {
@@ -65,11 +62,10 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.Main.immediate) { state = transform(state) }
 
     fun visible() {
-        when (state.phase) {
-            Phase.STARTING -> runTask { restore() }
-            Phase.IDLE, Phase.CURRENT, Phase.AVAILABLE -> check(quiet = true)
-            Phase.PAUSED -> start()
-            else -> Unit
+        when {
+            state.phase == Phase.STARTING -> runTask { restore() }
+            state.phase == Phase.PAUSED -> start()
+            state.rechecks -> check(quiet = true)
         }
     }
 
@@ -79,39 +75,33 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
                 task?.cancel()
                 state = state.failed(UpdateProblem.NETWORK)
             }
-            Phase.STARTING, Phase.IDLE, Phase.CURRENT, Phase.AVAILABLE -> task?.cancel()
+            Phase.STARTING -> task?.cancel()
             Phase.CHECKING -> {
                 task?.cancel()
                 state = UpdateState(Phase.IDLE)
             }
             Phase.DOWNLOADING -> cancel(paused = true)
-            else -> Unit
+            else -> if (state.rechecks) task?.cancel()
         }
     }
 
-    private fun cachedRelease(): Release? {
-        val tag = prefs.getString("tag", null) ?: return null
-        val bytes = prefs.getLong("bytes", 0)
-        if (releaseCode(tag) == null || bytes !in 1..MAX_APK_BYTES) return null
-        return Release(tag, prefs.getString("notes", "").orEmpty(), bytes)
-    }
-
     private suspend fun restore() {
-        val cached = cachedRelease()
+        val cached = prefs.cachedRelease()
         val next = cached?.takeIf { isNewer(it.tag, BuildConfig.VERSION_CODE) }
         val session = prefs.getInt("session", -1)
         // Changing unknown-source access may kill the process. This is the sole
         // exception to startup cleanup, and the retained files are always reverified.
         if (next != null && prefs.getString("permission", null) == next.tag &&
             !updateDue(prefs.getLong("savedAt", 0L), System.currentTimeMillis()) &&
-            files.apk.length() == next.bytes && files.checksum() != null &&
+            files.holds(next) &&
             app.packageManager.canRequestPackageInstalls()
         ) {
             change { UpdateState(Phase.SETTINGS, next) }
             continueAfterSettings(next)
             return
         }
-        files.clean()
+        val ready = next != null && app.downloaded(next)
+        if (!ready) files.clean()
         prefs.edit().remove("permission").apply()
         if (session >= 0) {
             if (cached != null && cached.code <= BuildConfig.VERSION_CODE) {
@@ -120,18 +110,18 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
                 return
             }
             if (InstallReceiver.result.value?.id == session) {
-                change { UpdateState(Phase.INSTALLING, next, session = session) }
+                change { UpdateState(Phase.INSTALLING, next, session = session, ready = ready) }
                 return
             }
             // A killed process may have lost the pending confirmation intent.
             abandon(session)
             prefs.edit().remove("session").apply()
-            change { UpdateState(Phase.ERROR, next, problem = UpdateProblem.INSTALL) }
+            change { UpdateState(Phase.ERROR, next, problem = UpdateProblem.INSTALL, ready = ready) }
             return
         }
         val due = updateDue(prefs.getLong("last", 0L), System.currentTimeMillis())
         val phase = restoredPhase(due, next, prefs.getInt("confirmedCode", -1), BuildConfig.VERSION_CODE)
-        change { UpdateState(phase, next) }
+        change { UpdateState(phase, next, ready = ready) }
         if (due) fetch()
     }
 
@@ -141,7 +131,12 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
         if (!quiet) state = UpdateState(Phase.CHECKING)
         runTask {
             if (quiet) {
-                if (!updateDue(prefs.getLong("last", 0L), System.currentTimeMillis())) return@runTask
+                if (!updateDue(prefs.getLong("last", 0L), System.currentTimeMillis())) {
+                    // The daily job may have downloaded it while this screen was in the background.
+                    val next = prefs.cachedRelease()?.takeIf { isNewer(it.tag, BuildConfig.VERSION_CODE) }
+                    if (next != null) change { UpdateState(Phase.AVAILABLE, next, ready = app.downloaded(next)) }
+                    return@runTask
+                }
                 change { it.copy(phase = Phase.QUIET) }
             }
             fetch()
@@ -149,15 +144,8 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun fetch() {
-        // Count attempts too, so repeated opens during an outage don't hammer GitHub.
-        if (!prefs.edit().remove("confirmedCode").putLong("last", System.currentTimeMillis()).commit())
-            throw UpdateFailure(UpdateProblem.SPACE)
-        val next = checkUpdate()
-        val editor = prefs.edit().putString("tag", next?.tag).putString("notes", next?.notes)
-            .putLong("bytes", next?.bytes ?: 0L)
-            .putInt("confirmedCode", if (next == null) BuildConfig.VERSION_CODE else -1)
-        if (!editor.commit()) throw UpdateFailure(UpdateProblem.SPACE)
-        change { it.checked(next) }
+        val next = prefs.fetchRelease()
+        change { it.checked(next, next != null && app.downloaded(next)) }
     }
 
     fun start() {
@@ -183,11 +171,9 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
 
     fun postpone() {
         if (state.phase != Phase.PERMISSION && state.phase != Phase.ERROR) return
-        state = UpdateState(if (state.release == null) Phase.IDLE else Phase.AVAILABLE, state.release)
-        runTask {
-            prefs.edit().remove("permission").apply()
-            files.clean()
-        }
+        state = state.postpone()
+        prefs.edit().remove("permission").apply()
+        if (!state.ready) runTask { files.clean() }
     }
 
     fun openingSettings() {
@@ -218,6 +204,7 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
         var committed = false
         try {
             app.verifyDownload(files, release)
+            prefs.edit().putString("ready", release.tag).apply()
             val allowed = app.packageManager.canRequestPackageInstalls()
             if (!allowed) {
                 retain = true
@@ -226,9 +213,11 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
             }
             // PackageInstaller stages its own copy while the verified APK still exists.
             if (!hasStagingSpace(files.apk.usableSpace, release.bytes)) throw UpdateFailure(UpdateProblem.SPACE)
+            // Kept until the update is really installed, so cancelling costs no second download.
+            retain = true
             change { it.verified(true) }
             val id = app.installDownload(files) { session ->
-                if (!prefs.edit().remove("permission").putInt("session", session).commit())
+                if (!prefs.edit().remove("permission").putInt("session", session).rememberService().commit())
                     throw UpdateFailure(UpdateProblem.SPACE)
             }
             committed = true
@@ -237,7 +226,6 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
             if (!committed) prefs.edit().remove("permission").remove("session").apply()
             throw e
         } finally {
-            // Once committed, Android owns a separate copy in its installer session.
             if (!retain) files.clean()
         }
     }
@@ -249,10 +237,11 @@ internal class Updater(private val app: Application) : AndroidViewModel(app) {
     fun finish(id: Int, error: UpdateProblem?) {
         if (state.phase != Phase.INSTALLING || state.session != id) return
         state = state.finished(id, error)
+        val ready = state.ready
+        prefs.edit().remove("session").apply()
         runTask {
             if (error != null) abandon(id)
-            prefs.edit().remove("session").apply()
-            files.clean()
+            if (!ready) files.clean()
         }
     }
 }
