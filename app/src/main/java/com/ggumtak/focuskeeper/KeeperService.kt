@@ -33,8 +33,8 @@ private const val EVENTS = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
     AccessibilityEvent.TYPE_VIEW_SCROLLED
 
 internal const val GESTURE_WAIT = 60L
-/** For a while Android still sends touches to the removed layer, and they are lost. 60 ms was too short. */
-private const val LAYER_WAIT = 150L
+/** The longest wait for Android to drop the touch layer, see whenClear. */
+private const val LAYER_WAIT = 400L
 internal const val RAISED = "raised"
 private const val FOLLOW = 200L
 private const val POINTER_REST = 3_000L
@@ -633,12 +633,23 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         Diagnostics.watchingTouch = layer.placed
     }
 
-    /** Clears the way for a gesture. Android needs a moment to apply the change, see LAYER_WAIT. */
+    /** Clears the way for a gesture. Android needs a moment to apply the change, see whenClear. */
     private fun lowerLayer(time: Long = 0L) {
-        layerRest = maxOf(layerRest, now() + LAYER_WAIT + time + 400L)
+        layerRest = maxOf(layerRest, now() + GESTURE_WAIT + time + 400L)
         removeLayer()
         worker.removeCallbacks(restoreLayer)
         worker.postAtTime(restoreLayer, layerRest)
+    }
+
+    /** For a moment Android still sends touches to the removed layer, and they are lost. The list of
+     * windows comes from the same place, so act once the layer is gone from it. */
+    private fun whenClear(end: Long = now() + LAYER_WAIT, act: () -> Unit) {
+        val clear = now() >= end || try {
+            windows.orEmpty().none { it.title?.toString() == TOUCH_LAYER }
+        } catch (_: Exception) {
+            true
+        }
+        if (clear) act() else worker.postDelayed({ guarded { whenClear(end, act) } }, 20L)
     }
 
     private fun removeLayer() = protect("터치 감지") {
@@ -684,7 +695,6 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val keys = inputRevision.get()
         val key = current
         // First, so that the search below is part of the wait.
-        val clear = now() + LAYER_WAIT
         lowerLayer()
         val onBox = touch.finger && !touch.moved && key != null && gate.state == KeyboardGate.State.HELD &&
             available(key) && try {
@@ -696,13 +706,12 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             }
         val from = messageBox?.second?.bounds
         val time = touch.duration.coerceIn(40L, 3_000L)
-        lowerLayer(if (touch.finger) time else POINTER_REST)
         val path = Path().apply {
             moveTo(touch.x, touch.y)
             if (touch.moved) lineTo(touch.endX, touch.endY)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, maxOf(0L, clear - now()), time)).build()
+            .addStroke(GestureDescription.StrokeDescription(path, GESTURE_WAIT, time)).build()
         Diagnostics.touched(onBox)
         fun raise() = guarded {
             if (onBox && key != null && stamp == revision.get() && gate.state == KeyboardGate.State.HELD) {
@@ -716,7 +725,10 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             override fun onCompleted(description: GestureDescription?) = raise()
             override fun onCancelled(description: GestureDescription?) = raise()
         }
-        if (!dispatchGesture(gesture, callback, worker)) raise()
+        whenClear {
+            lowerLayer(if (touch.finger) time else POINTER_REST)
+            if (!dispatchGesture(gesture, callback, worker)) raise()
+        }
     }
 
     /** Some apps drop a request made before the keyboard was allowed, so ask again. Web pages
@@ -1131,7 +1143,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private fun tap(x: Float, y: Float) {
         val path = Path().apply { moveTo(x, y) }
         val tap = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, if (layer.placed) LAYER_WAIT else GESTURE_WAIT, 60L))
+            .addStroke(GestureDescription.StrokeDescription(path, GESTURE_WAIT, 60L))
             .build()
         lowerLayer()
         dispatchGesture(tap, null, null)

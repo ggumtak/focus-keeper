@@ -119,8 +119,6 @@ class KeeperServiceTest {
         val before = gestures
         call("touched", BoxTouch(x, y, x, y, 60, false, finger))
         assertEquals(before + 1, gestures)
-        // Sooner, Android would still give it to the removed layer.
-        assertTrue(shadowOf(service).gesturesDispatched.last().description().getStroke(0).startTime >= 150L)
         return lastTouch().contains("허용")
     }
 
@@ -256,6 +254,26 @@ class KeeperServiceTest {
         assertTrue(Regex("입력란 터치 감지 중 아니오 \\(마지막 감지 [0-9:]{8}~[0-9:]{8}\\)").containsMatchIn(report()))
     }
 
+    @Test fun theTouchWaitsUntilAndroidDroppedTheLayer() {
+        for (gone in listOf(100L, null)) {
+            show(box())
+            val rest = FocusShadow.shown
+            FocusShadow.shown = {
+                rest() + window(9, AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY, boxRect, 4, null, false)
+                    .also { shadowOf(it).setTitle(TOUCH_LAYER) }
+            }
+            val before = gestures
+            call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
+            later(gone ?: 350)
+            assertEquals(before, gestures)
+            if (gone != null) FocusShadow.shown = rest
+            later(60)
+            assertEquals(before + 1, gestures)
+            later(1_000)
+            assertEquals(before + 1, gestures)
+        }
+    }
+
     @Test fun theLayerIsBackRightAfterASwipe() {
         show(node(boxRect, "android.widget.EditText", edit = true, focus = true))
         FocusShadow.focused = root.getChild(0)
@@ -264,7 +282,7 @@ class KeeperServiceTest {
         assertTrue(layer.placed)
         call("touched", BoxTouch(200f, 730f, 200f, 500f, 100, true))
         assertFalse(layer.placed)
-        later(600)
+        later(500)
         assertFalse(layer.placed)
         later(100)
         assertTrue(layer.placed)
