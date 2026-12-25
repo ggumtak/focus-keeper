@@ -118,8 +118,9 @@ internal class TouchLayer(
             if (event.actionMasked != MotionEvent.ACTION_HOVER_EXIT) pointer()
             true
         }
-        setOnGenericMotionListener { _, _ ->
-            pointer()
+        setOnGenericMotionListener { _, event ->
+            // A click also reports its button here, while it is still going on.
+            if (event.actionMasked == MotionEvent.ACTION_SCROLL) pointer()
             true
         }
         setOnTouchListener { _, event ->

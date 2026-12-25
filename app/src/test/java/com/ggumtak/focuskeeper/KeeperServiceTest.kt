@@ -281,6 +281,7 @@ class KeeperServiceTest {
         fun press(tool: Int, source: Int, buttons: Int = 0): BoxTouch? {
             got.clear()
             view.dispatchTouchEvent(event(MotionEvent.ACTION_DOWN, tool, source, buttons))
+            if (buttons != 0) view.dispatchGenericMotionEvent(event(MotionEvent.ACTION_BUTTON_PRESS, tool, source, buttons))
             view.dispatchTouchEvent(event(MotionEvent.ACTION_UP, tool, source))
             return got.singleOrNull()
         }
