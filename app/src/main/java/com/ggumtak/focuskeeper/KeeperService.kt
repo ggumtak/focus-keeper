@@ -694,11 +694,11 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val stamp = revision.get()
         val keys = inputRevision.get()
         val key = current
-        val app = frontApp()
         // First, so that the search below is part of the wait. The layer stays away until the touch
         // was passed on, and from then on only as long as that takes.
         val rest = layerRest
         lowerLayer(LAYER_WAIT + 500L)
+        val app = frontApp()
         val onBox = touch.finger && !touch.moved && key != null && gate.state == KeyboardGate.State.HELD &&
             available(key) && try {
                 boxAt(key, touch.x.toInt(), touch.y.toInt()) { _, field, _ -> aim(key, field) }
@@ -818,7 +818,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         worker.post { protect("단축키") { execute(command) } }
     }
 
-    private fun execute(command: Command, prior: SendAttempt? = null, again: Boolean = false) {
+    private fun execute(command: Command, prior: SendAttempt? = null) {
         val key = command.key
         val sending = command.shortcut == Shortcut.SEND
         val ticket = command.ticket
@@ -849,12 +849,6 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 actions.focusedField()?.let { remember(key, it) }
                 if (sending) {
                     val result = actions.send(memory[key], prior) { session.get() == command.stamp }
-                    // A page may have let go of the box for a moment. Nothing was pressed yet, and
-                    // any key pressed until then cancels the send.
-                    if (prior == null && !again && result.reason == SendIssue.INPUT.reason) {
-                        worker.postDelayed({ protect("단축키") { execute(command, again = true) } }, 300L)
-                        return
-                    }
                     val failure = prior != null && !prior.clickAccepted && prior.target.method != SendMatch.IME
                     val detail = if (prior != null && result.failed) {
                         listOfNotNull(prior.target.summary(), result.search).joinToString("\n")

@@ -297,7 +297,7 @@ class KeeperServiceTest {
         }
     }
 
-    private fun send(focusAfter: Long?, type: Boolean = false): Pair<Int, String> {
+    private fun send(focusAfter: Long?): Pair<Int, String> {
         var clicks = 0
         fun chat(top: Int, focus: Boolean, words: String?) {
             val go = button(Rect(320, top, 380, top + 60)).apply { contentDescription = "Send" }
@@ -314,15 +314,14 @@ class KeeperServiceTest {
         val ticket = Diagnostics.history.record(app, true, ShortcutKey.ENTER, KeyModifiers(true, false, false, false, false), true, false, "")
         call("queueShortcut", key, Shortcut.SEND, ticket)
         if (focusAfter != null && focusAfter > 0) { later(focusAfter); chat(400, true, "hi") }
-        if (type) get<java.util.concurrent.atomic.AtomicLong>("inputRevision").incrementAndGet()
         later(3_000)
         return clicks to Diagnostics.history.snapshot().first { it.id == ticket!!.id }.outcome
     }
 
     @Test fun aSendIsPressedOnceAndNotCalledFailedWhenTheBoxIsGone() {
         assertEquals(1 to "전송 누름 · 결과 확인 못 함", send(0))
-        assertEquals(1, send(200).first)
-        assertEquals(0, send(200, type = true).first)
+        // Never tried again later: by then it could be another conversation with its own draft.
+        assertEquals(0, send(200).first)
         assertEquals(0, send(null).first)
     }
 
