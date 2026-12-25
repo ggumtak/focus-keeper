@@ -119,6 +119,8 @@ class KeeperServiceTest {
         val before = gestures
         call("touched", BoxTouch(x, y, x, y, 60, false, finger))
         assertEquals(before + 1, gestures)
+        // Sooner, Android would still give it to the removed layer.
+        assertTrue(shadowOf(service).gesturesDispatched.last().description().getStroke(0).startTime >= 150L)
         return lastTouch().contains("허용")
     }
 
@@ -262,9 +264,9 @@ class KeeperServiceTest {
         assertTrue(layer.placed)
         call("touched", BoxTouch(200f, 730f, 200f, 500f, 100, true))
         assertFalse(layer.placed)
-        later(450)
+        later(600)
         assertFalse(layer.placed)
-        later(150)
+        later(100)
         assertTrue(layer.placed)
     }
 

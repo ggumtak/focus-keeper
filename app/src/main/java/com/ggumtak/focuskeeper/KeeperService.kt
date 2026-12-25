@@ -32,8 +32,9 @@ private const val EVENTS = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
     AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or AccessibilityEvent.TYPE_VIEW_FOCUSED or
     AccessibilityEvent.TYPE_VIEW_SCROLLED
 
-/** Time for Android to drop the touch layer before a gesture reaches the same place. */
 internal const val GESTURE_WAIT = 60L
+/** For a while Android still sends touches to the removed layer, and they are lost. 60 ms was too short. */
+private const val LAYER_WAIT = 150L
 internal const val RAISED = "raised"
 private const val FOLLOW = 200L
 private const val POINTER_REST = 3_000L
@@ -632,9 +633,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         Diagnostics.watchingTouch = layer.placed
     }
 
-    /** Clears the way for a gesture. Android needs a moment to apply the change, see GESTURE_WAIT. */
+    /** Clears the way for a gesture. Android needs a moment to apply the change, see LAYER_WAIT. */
     private fun lowerLayer(time: Long = 0L) {
-        layerRest = maxOf(layerRest, now() + GESTURE_WAIT + time + 400L)
+        layerRest = maxOf(layerRest, now() + LAYER_WAIT + time + 400L)
         removeLayer()
         worker.removeCallbacks(restoreLayer)
         worker.postAtTime(restoreLayer, layerRest)
@@ -682,6 +683,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val stamp = revision.get()
         val keys = inputRevision.get()
         val key = current
+        // First, so that the search below is part of the wait.
+        val clear = now() + LAYER_WAIT
+        lowerLayer()
         val onBox = touch.finger && !touch.moved && key != null && gate.state == KeyboardGate.State.HELD &&
             available(key) && try {
                 boxAt(key, touch.x.toInt(), touch.y.toInt()) { _, field, _ -> aim(key, field) }
@@ -698,7 +702,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (touch.moved) lineTo(touch.endX, touch.endY)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, GESTURE_WAIT, time)).build()
+            .addStroke(GestureDescription.StrokeDescription(path, maxOf(0L, clear - now()), time)).build()
         Diagnostics.touched(onBox)
         fun raise() = guarded {
             if (onBox && key != null && stamp == revision.get() && gate.state == KeyboardGate.State.HELD) {
@@ -1127,7 +1131,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private fun tap(x: Float, y: Float) {
         val path = Path().apply { moveTo(x, y) }
         val tap = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, GESTURE_WAIT, 60L))
+            .addStroke(GestureDescription.StrokeDescription(path, if (layer.placed) LAYER_WAIT else GESTURE_WAIT, 60L))
             .build()
         lowerLayer()
         dispatchGesture(tap, null, null)
