@@ -247,7 +247,8 @@ internal class AndroidTree(private val key: WindowKey) : NodeTree<AccessibilityN
     override fun refresh(node: AccessibilityNodeInfo) = node.refresh()
     override fun focused(node: AccessibilityNodeInfo) = node.isFocused
     override fun visible(node: AccessibilityNodeInfo) = node.isVisibleToUser
-    override fun clickable(node: AccessibilityNodeInfo) = node.isClickable
+    override fun drawingOrder(node: AccessibilityNodeInfo) = node.drawingOrder
+    override fun clickable(node: AccessibilityNodeInfo) = node.isClickable || node.isLongClickable
     override fun scrollable(node: AccessibilityNodeInfo) = node.isScrollable
     override fun acceptsText(node: AccessibilityNodeInfo) = node.acceptsText()
     override fun candidate(node: AccessibilityNodeInfo) = node.inputCandidate() && key.owns(node)

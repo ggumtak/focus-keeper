@@ -196,9 +196,36 @@ class FocusCycleTest {
         assertFalse(gate.closed(1100, showing = false))
         assertFalse(gate.closed(1500, showing = true))
         assertFalse(gate.closed(60_000, showing = true))
-        assertTrue(gate.closed(60_100, showing = false))
+        assertFalse(gate.closed(60_100, showing = false)) // One look may miss it.
+        assertFalse(gate.closed(60_300, showing = true))
+        assertFalse(gate.closed(60_600, showing = false))
+        assertTrue(gate.leaving)
+        assertTrue(gate.closed(61_000, showing = false))
         gate.open(70_000)
         assertFalse(gate.closed(71_900, showing = false))
-        assertTrue(gate.closed(72_000, showing = false))
+        assertFalse(gate.closed(72_000, showing = false))
+        assertTrue(gate.closed(72_400, showing = false))
+    }
+
+    @Test fun anAppWithoutABoxIsNotReadAgainAndAgain() {
+        fun blank(time: Long) {
+            assertTrue(cycle.ready(time))
+            cycle.blank(time)
+            cycle.recheck(time, missing = true)
+        }
+        cycle.event(window, Change.WINDOW, 0)
+        // The box of an app that is still opening is found as soon as before.
+        blank(400)
+        blank(1900)
+        cycle.event(window, Change.CONTENT, 2_000)
+        blank(cycle.due!!.also { assertEquals(2_400, it) })
+        cycle.event(window, Change.CONTENT, 2_500)
+        cycle.event(window, Change.CONTENT, 5_000)
+        assertEquals(6_400L, cycle.due)
+        cycle.event(window, Change.KEY, 5_100)
+        assertTrue(cycle.ready(5_100))
+        blank(5_100)
+        cycle.event(window, Change.CONTENT, 5_200)
+        assertTrue(cycle.ready(6_600))
     }
 }

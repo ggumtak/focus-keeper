@@ -8,6 +8,7 @@ internal interface NodeTree<N : Any> {
     fun refresh(node: N): Boolean
     fun focused(node: N): Boolean
     fun visible(node: N): Boolean
+    fun drawingOrder(node: N): Int = 0
     fun clickable(node: N): Boolean
     fun scrollable(node: N): Boolean
     fun acceptsText(node: N): Boolean
@@ -16,16 +17,32 @@ internal interface NodeTree<N : Any> {
     fun release(node: N)
 }
 
-/** The caller owns the root. Every other fetched node is kept only until release(). */
+/** Where a node sits in its window, to tell which of two overlapping ones is on top. */
+private class Place(val up: Place?, val drawn: Int, val index: Int) {
+    private val path: List<Place> get() = generateSequence(this) { it.up }.toList().asReversed()
+
+    /** A child counts as above its parent, never the other way round. */
+    fun above(other: Place): Boolean {
+        val mine = path
+        val theirs = other.path
+        val fork = mine.indices.firstOrNull { mine[it] !== theirs.getOrNull(it) } ?: return false
+        val rival = theirs.getOrNull(fork) ?: return true
+        return compareValuesBy(mine[fork], rival, Place::drawn, Place::index) > 0
+    }
+}
+
+/** The caller owns the root. Every other fetched node is kept only until release(). With a point, it
+ * reads what lies there instead of stopping at the focused box. */
 internal class InputScan<N : Any>(
     private val tree: NodeTree<N>, private val root: N, private val limit: Int = 1500,
-    private val current: () -> Boolean,
+    private val point: Pair<Int, Int>? = null, private val current: () -> Boolean,
 ) {
-    private class Frame<N>(val node: N, var next: Int)
+    private class Frame<N>(val node: N, var next: Int, val place: Place)
 
     private val fetched = mutableListOf<N>()
     private val candidates = mutableListOf<Pair<Field, N>>()
     private val controls = mutableListOf<Field>()
+    private val hits = mutableListOf<Pair<Field, Place>>()
     private val kinds = mutableMapOf<String, Int>()
     val fields get() = candidates.map { it.first }
 
@@ -60,7 +77,18 @@ internal class InputScan<N : Any>(
         } else Diagnostics.searched("다른 입력란에 포커스 · 선택 없음")
     }
 
-    private fun visit(node: N) {
+    private fun Field.atPoint() = point != null && visible && at(point.first, point.second)
+
+    private fun visit(node: N, place: Place) {
+        if (point != null) {
+            if (tree.focused(node) && tree.acceptsText(node)) textFocused = true
+            val field = tree.field(node)
+            if (!field.atPoint()) return
+            if (tree.candidate(node)) candidates.add(field to node)
+            else if (!tree.clickable(node) && !tree.acceptsText(node)) return
+            hits.add(field to place)
+            return
+        }
         if (tree.focused(node) && tree.refresh(node) && tree.focused(node)) observe(node)
         if (textFocused) return
         val field = tree.field(node)
@@ -78,9 +106,10 @@ internal class InputScan<N : Any>(
         val lists = ArrayDeque<Frame<N>>()
         val hidden = ArrayDeque<Frame<N>>()
         var gaps = false
-        visit(root)
-        open.addLast(Frame(root, tree.childCount(root) - 1))
-        while (!textFocused) {
+        val top = Place(null, 0, 0)
+        visit(root, top)
+        open.addLast(Frame(root, tree.childCount(root) - 1, top))
+        while (point != null || !textFocused) {
             val frame = open.lastOrNull()
             if (frame == null) {
                 val next = lists.removeFirstOrNull() ?: run {
@@ -100,14 +129,18 @@ internal class InputScan<N : Any>(
             }
             if (fetched.size >= limit || !current()) return
             // Bottom composers are usually late siblings.
-            val child = tree.child(frame.node, frame.next--)
+            val index = frame.next--
+            val child = tree.child(frame.node, index)
             if (child == null) {
                 gaps = true
                 continue
             }
             fetched.add(child)
-            visit(child)
-            val inner = Frame(child, tree.childCount(child) - 1)
+            val place = Place(frame.place, if (point == null) 0 else tree.drawingOrder(child), index)
+            visit(child, place)
+            if (point != null && tree.field(child).run { bounds.valid && !atPoint() && (!visible || tree.scrollable(child)) })
+                continue // Scrolled away, or a list elsewhere. An empty web container may still show its children.
+            val inner = Frame(child, tree.childCount(child) - 1, place)
             when {
                 !tree.visible(child) -> hidden
                 tree.scrollable(child) -> lists
@@ -115,6 +148,14 @@ internal class InputScan<N : Any>(
             }.addLast(inner)
         }
     }
+
+    /** What takes a touch at the point: a box, or a button, which has no node here. */
+    fun topmost(): Field? = hits.reduceOrNull { best, next ->
+        // A clickable wrapper lies under its own box, and a button inside the box lies over it.
+        if (next.second.above(best.second)) next else best
+    }?.first
+
+    fun isBox(field: Field) = candidates.any { it.first === field }
 
     fun node(field: Field): N = candidates.first { it.first === field }.second
 
@@ -153,5 +194,6 @@ internal class InputScan<N : Any>(
         fetched.forEach(tree::release)
         fetched.clear()
         candidates.clear()
+        hits.clear()
     }
 }

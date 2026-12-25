@@ -10,6 +10,7 @@ private class Node(
     val box: BoxBounds, val type: String = "android.view.View", val id: String? = null, val edit: Boolean = false,
     val shown: Boolean = true, val scrolls: Boolean = false, val clicks: Boolean = false, val focus: Boolean = false,
     val password: Boolean = false, val hint: String? = null, val children: List<Node?> = emptyList(),
+    val drawn: Int = 0,
 )
 
 private object PlainTree : NodeTree<Node> {
@@ -20,6 +21,7 @@ private object PlainTree : NodeTree<Node> {
     override fun refresh(node: Node) = true
     override fun focused(node: Node) = node.focus
     override fun visible(node: Node) = node.shown
+    override fun drawingOrder(node: Node) = node.drawn
     override fun clickable(node: Node) = node.clicks
     override fun scrollable(node: Node) = node.scrolls
     override fun acceptsText(node: Node) = node.edit
@@ -113,6 +115,33 @@ class InputScanTest {
         val busy = scan(window(edit(300, 400, focus = true), chat(10), edit(1800, 1900)))
         assertTrue(busy.textFocused)
         assertEquals(300, busy.remembered?.top)
+    }
+
+    @Test fun aPointIsReadForWhatLiesOnTop() {
+        fun at(x: Int, y: Int, vararg children: Node?, limit: Int = 1500) =
+            InputScan(PlainTree, window(*children), limit, x to y) { true }.apply { run() }
+        fun button(top: Int, bottom: Int, left: Int = 40, right: Int = 800, vararg inner: Node) =
+            Node(box(top, bottom, left, right), "Button", clicks = true, children = inner.toList())
+        val composer = edit(1800, 1900, focus = true)
+        // A long chat elsewhere is not read, and the focused box does not end the search.
+        val plain = at(400, 1850, chat(3000), composer)
+        assertTrue(plain.complete)
+        assertTrue(plain.isBox(plain.topmost()!!))
+        // Behind it, around it, over it, inside it.
+        assertTrue(at(400, 1850, button(1700, 1950), composer).run { isBox(topmost()!!) })
+        assertTrue(at(400, 1850, button(1700, 1950, inner = arrayOf(composer))).run { isBox(topmost()!!) })
+        assertFalse(at(400, 1850, composer, button(1700, 1950)).run { isBox(topmost()!!) })
+        val inside = Node(composer.box, "android.widget.EditText", edit = true, children = listOf(button(1800, 1900, 700, 800)))
+        assertFalse(at(750, 1850, inside).run { isBox(topmost()!!) })
+        assertTrue(at(400, 1850, inside).run { isBox(topmost()!!) })
+        // The drawing order wins over the order in the tree.
+        val raised = Node(composer.box, "android.widget.EditText", edit = true, drawn = 5)
+        assertTrue(at(400, 1850, raised, button(1700, 1950)).run { isBox(topmost()!!) })
+        // Another box has the focus and nothing is here.
+        val away = at(400, 1850, edit(100, 160, focus = true))
+        assertTrue(away.textFocused)
+        assertNull(away.topmost())
+        assertFalse(at(400, 1850, null, composer).complete)
     }
 
     @Test fun missingChildrenKeepTheSearchIncomplete() {

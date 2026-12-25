@@ -19,6 +19,8 @@ import java.time.format.DateTimeFormatter
  * KeeperService turns it on for as long as a touch keeps the keyboard up. */
 internal fun Context.keyboardShownByAndroid(): Boolean? =
     runCatching { Settings.Secure.getInt(contentResolver, "show_ime_with_hard_keyboard", 0) != 0 }.getOrNull()
+        // A touch that raised the keyboard also turned it on, for a moment.
+        ?.let { it && !updatePrefs.getBoolean(RAISED, false) }
         .also { Diagnostics.androidShows = it }
 
 // The queried codes are a fixed device-capability probe, never keys typed by the user.
@@ -105,6 +107,18 @@ internal object Diagnostics {
     @Volatile private var scan: Note? = null
     @Volatile var androidShows: Boolean? = null
     @Volatile var watchingTouch = false
+        set(value) {
+            if (field == value) return
+            field = value
+            // This screen itself ends the watching, so keep when it last ran.
+            val time = System.currentTimeMillis()
+            if (value) watchStart = time else watched = "(마지막 감지 ${format(watchStart)}~${format(time)})"
+        }
+    private var watchStart = 0L
+    @Volatile private var watched: String? = null
+    /** Android did not let the last touch bring up the keyboard. */
+    var keyboardRefused by mutableStateOf(false)
+        private set
     @Volatile private var touch: Note? = null
     @Volatile var reconnect: String? = null
     @Volatile private var event: Note? = null
@@ -126,7 +140,12 @@ internal object Diagnostics {
 
     fun searched(detail: String) { search = Note(detail) }
     fun touched(onBox: Boolean) {
-        touch = Note(if (onBox) "입력란 터치로 화면 키보드 허용" else "밀기 또는 입력란 없음으로 터치만 전달")
+        touch = Note(if (onBox) "입력란 터치로 화면 키보드 허용" else
+            "밀었거나 버튼·다른 창이 있거나 입력란이 없어 화면 키보드는 열지 않고 터치만 전달")
+    }
+    fun raised(done: Boolean) {
+        keyboardRefused = !done
+        if (!done) touch = Note("입력란을 터치했지만 안드로이드가 화면 키보드 열기를 허용하지 않음")
     }
     fun scanned(detail: String) { scan = Note(detail) }
 
@@ -159,7 +178,8 @@ internal object Diagnostics {
             lastInApp?.takeIf { it != check && it != result }?.let { "앱에서 확인  " + display(it) },
             scan?.let { "입력란 탐색  " + display(it) },
             search?.let { "입력란 확인  " + display(it) },
-            "안드로이드 화면 키보드 표시 ${when (androidShows) { true -> "켜짐"; false -> "꺼짐"; null -> "알 수 없음" }} · 입력란 터치 감지 중 ${yes(watchingTouch)}",
+            "안드로이드 화면 키보드 표시 ${when (androidShows) { true -> "켜짐"; false -> "꺼짐"; null -> "알 수 없음" }} · 입력란 터치 감지 중 ${yes(watchingTouch)}" +
+                (watched?.takeIf { !watchingTouch }?.let { " $it" } ?: ""),
             touch?.let { "마지막 입력란 터치  " + display(it) },
             "마지막 포커스 동작  " + display(result),
             "최근 1분 시도  ${attempts.count(SystemClock.elapsedRealtime())}회",

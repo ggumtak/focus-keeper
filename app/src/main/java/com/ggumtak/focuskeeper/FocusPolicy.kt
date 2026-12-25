@@ -21,6 +21,8 @@ internal data class Field(
     val width get() = right - left
     val kind get() = SendDiagnostics.className(type).substringAfterLast('.')
 
+    fun at(x: Int, y: Int) = x in left until right && y in top until bottom
+
     fun matches(other: Field): Boolean {
         if (viewId != null && other.viewId != null && viewId != other.viewId) return false
         return left == other.left && right == other.right && top == other.top && bottom == other.bottom
@@ -120,6 +122,8 @@ internal class FocusCycle {
     private var scrolling = false
     private var scrollTime = 0L
     private var checksLeft = 0
+    private var blanks = 0
+    private var restUntil = 0L
     private var movingSince = 0L
     private var movedAt = -MOVING
     // Without a physical keyboard, taking focus back would raise the on-screen one over the chat.
@@ -153,10 +157,19 @@ internal class FocusCycle {
             reset(key)
         }
         checksLeft = 2
+        if (change != Change.CONTENT) blanks = 0
+        if (blanks == 0) restUntil = 0
         val end = deadline ?: (now + 1_500).also { deadline = it }
         val settle = when (change) { Change.KEY -> 0L; Change.FOCUS -> 300L; else -> 400L }
         due = minOf(end, maxOf(nextAllowed, now + settle))
         if (change == Change.CONTENT && moving(now)) due = maxOf(due!!, restAt())
+        due = maxOf(due!!, restUntil)
+    }
+
+    /** The whole window was read and never had a box. An app that keeps changing need not be read
+     * again and again, but a new window or a key looks at once. */
+    fun blank(now: Long) {
+        if (++blanks >= 3) restUntil = now + 4_000
     }
 
     fun afterScroll(key: WindowKey, now: Long) {
@@ -223,11 +236,12 @@ internal class FocusCycle {
             nextAllowed = 0
         }
         deadline = now + 1_500
-        due = deadline
+        due = maxOf(now + 1_500, restUntil)
     }
 
     fun focused() {
         reading = false
+        blanks = 0
         if (scrolling) due = null else pause()
     }
 
@@ -244,6 +258,8 @@ internal class FocusCycle {
     fun reset(key: WindowKey? = null) {
         pause()
         reading = false
+        blanks = 0
+        restUntil = 0
         window = key
     }
 }

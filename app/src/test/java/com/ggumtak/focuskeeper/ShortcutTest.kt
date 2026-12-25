@@ -20,11 +20,14 @@ class ShortcutTest {
 
     @Test fun requestsFilteringOnlyWhenNeeded() {
         val settings = ShortcutSettings()
-        assertTrue(settings.shouldFilter(true, true, true))
-        assertTrue(settings.shouldFilter(true, false, false))
-        assertFalse(settings.shouldFilter(false, false, true))
-        assertFalse(settings.shouldFilter(true, true, false))
-        assertFalse(settings.copy(scroll = false, send = false).shouldFilter(true, false, true))
+        assertTrue(settings.shouldFilter(true, true, true, false))
+        assertTrue(settings.shouldFilter(true, false, false, false))
+        assertFalse(settings.shouldFilter(false, false, true, true))
+        assertFalse(settings.shouldFilter(true, true, false, true))
+        val none = settings.copy(scroll = false, send = false)
+        assertFalse(none.shouldFilter(true, false, true, false))
+        assertTrue(none.shouldFilter(true, false, true, true))
+        assertFalse(none.shouldFilter(true, false, false, true))
     }
 
     @Test fun onlyExactCombinationsMatch() {
