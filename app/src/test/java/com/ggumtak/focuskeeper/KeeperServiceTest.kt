@@ -409,6 +409,13 @@ class KeeperServiceTest {
         chat(700, false, "main", edit).apply { setBoundsInScreen(Rect(20, 700, 310, 660)); isVisibleToUser = false }
         remember(600, edit)
         assertEquals(0, result(press()).first)
+        // Only a strip of the box used last still shows, behind the message box.
+        for (top in listOf(735, 749, 759)) {
+            val strip = node(Rect(20, top, 310, 760), "android.widget.EditText", edit = true).apply { text = "edit" }
+            chat(700, false, "main", strip)
+            remember(600, strip)
+            assertEquals("$top", 0, result(press()).first)
+        }
         // Behind the message box in use it is no reason not to send.
         val behind = node(Rect(20, 680, 310, 740), "android.widget.EditText", edit = true).apply { text = "edit" }
         chat(700, true, "main", behind)
@@ -516,19 +523,18 @@ class KeeperServiceTest {
     }
 
     @Test fun aWrapperThatLooksLikeABoxDoesNotStopTheSend() {
-        for (r in listOf(Rect(20, 700, 310, 760), Rect(0, 690, 411, 770))) for (focus in listOf(true, false)) {
-            val wrapper = node(r, "android.widget.EditText", edit = true)
-            chat(700, focus, "hi", wrapper)
-            remember(700)
-            assertEquals("$r $focus", 1, result(press()).first)
+        // The same size, a little larger, and with the button in a row of its own below the text.
+        for ((r, top) in listOf(Rect(20, 700, 310, 760) to 700, Rect(0, 690, 411, 770) to 700, Rect(0, 690, 411, 810) to 760)) {
+            for (focus in listOf(true, false)) {
+                val go = button(Rect(320, top, 380, top + 40)).apply { contentDescription = "Send" }
+                shadowOf(go).setOnPerformActionListener { action, _ -> if (action == AccessibilityNodeInfo.ACTION_CLICK) clicks++; true }
+                val field = node(Rect(20, 700, 310, 760), "android.widget.EditText", edit = true, focus = focus).apply { text = "hi" }
+                show(node(r, "android.widget.EditText", edit = true).also { shadowOf(it).addChild(field) }, go)
+                FocusShadow.focused = field.takeIf { focus }
+                remember(700, field)
+                assertEquals("$r $focus", 1, result(press()).first)
+            }
         }
-        // The button may also sit in a row of its own below the text.
-        val go = button(Rect(320, 760, 380, 800)).apply { contentDescription = "Send" }
-        shadowOf(go).setOnPerformActionListener { action, _ -> if (action == AccessibilityNodeInfo.ACTION_CLICK) clicks++; true }
-        show(node(Rect(0, 690, 411, 810), "android.widget.EditText", edit = true),
-            node(Rect(20, 700, 310, 760), "android.widget.EditText", edit = true).apply { text = "hi" }, go)
-        remember(700)
-        assertEquals(1, result(press()).first)
     }
 
     @Test fun anOverdueCheckDoesNotHoldUpAPress() {
@@ -613,7 +619,10 @@ class KeeperServiceTest {
     @Test fun theBoxKeepsTheFocusForTheNextLetters() {
         for (focus in listOf(true, false)) for (accepted in listOf(true, false)) for (open in listOf(false, true)) {
             var focused = 0
-            shadowOf(chat(700, focus, "hi", sent = { accepted })).setOnPerformActionListener { action, _ ->
+            var left = false
+            val field = chat(700, focus, "hi", sent = { left = true; accepted })
+            NodeShadow.onRefresh = { if (left && it.isEditable) it.isFocused = false }
+            shadowOf(field).setOnPerformActionListener { action, _ ->
                 if (action == AccessibilityNodeInfo.ACTION_FOCUS) focused += clicks
                 true
             }
@@ -622,6 +631,7 @@ class KeeperServiceTest {
             press()
             later(50)
             assertEquals(if (focus && accepted && !open) 1 else 0, focused)
+            NodeShadow.onRefresh = {}
             result(press())
         }
         // A login box the app opened keeps it.

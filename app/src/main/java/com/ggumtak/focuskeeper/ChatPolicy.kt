@@ -206,8 +206,6 @@ internal object SendPolicy {
 
     /** A web page may place a box of the chat behind the message box, so the nearest one counts. */
     fun beside(button: BoxBounds, other: BoxBounds, input: BoxBounds): Boolean {
-        // What wraps the message box is no other box.
-        if (other.valid && other.clip(input) == input) return false
         // While the page moves a box may have its new top and its old bottom.
         val box = if (other.valid) other else other.copy(bottom = other.top + input.height)
         return button.centerY in box.top until box.bottom &&
