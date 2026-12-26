@@ -49,6 +49,7 @@ private const val KEY_WAIT = 300L
 internal const val RAISED = "raised"
 private const val FOLLOW = 200L
 private const val POINTER_REST = 3_000L
+/** Android tells hidden apps of a changed setting only after 10 s. */
 private const val NEWS_WAIT = 12_000L
 private const val BEGUN = 60L // By then the app has the first part of a repeated touch.
 
@@ -674,14 +675,21 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     private val settled = Runnable { mayReturn = false }
 
-    /** Android tells a keyboard app of the change at once only while it is on screen, and up to 10 s
-     * later while it is hidden. Until then it comes up fully with the focus, and Gboard also later.
-     * Repeating the change while it is up makes it go. Only once, as the user may also open it. */
+    /** Android tells a keyboard app of the change at once while it is on screen, but up to 10 s later
+     * while it is hidden. Until then it would still come up fully as soon as the box has the focus
+     * again, and Gboard also later. Repeating the change once it is asked to come up stops that. */
+    private fun tellAgain() = protect("화면 키보드") {
+        if (mayReturn && gate.state == KeyboardGate.State.HELD && !typing()) {
+            softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
+            softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+        }
+    }
+
+    /** It came up fully all the same. Only once, as the user may also open it from its own bar. */
     private fun settleReturn() {
         if (!mayReturn || gate.state != KeyboardGate.State.HELD || typing() || !showing()) return
+        tellAgain()
         mayReturn = false
-        softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
-        softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         follow()
     }
 
@@ -887,16 +895,16 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private fun nudge(key: WindowKey, touch: BoxTouch, from: BoxBounds?, keys: Long, step: Int = 0, tapped: Boolean = false) {
         if (!gate.rising(now()) || showing() || !available(key)) return
         var done = tapped
-        val hidden = keyboardHeight() == 0
-        // Gboard settled on its thin bar before it was allowed more, or the app asked for the
-        // keyboard before that was known to it. Repeating the change makes it look again.
-        if (step > 0 && step != 2 && (done || !hidden) && !typing()) {
-            softKeyboardController.setShowMode(SHOW_MODE_AUTO)
-            softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
+        if (step > 0 && keyboardHeight() > 0) {
+            // Gboard settled on its thin bar before it was allowed more. Repeating the change
+            // while it is visible makes it look again.
+            if (step != 2 && !typing()) {
+                softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+                softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
+            }
+        } else if (!done && !typing() && keys == inputRevision.get()) {
+            done = ask(key, touch, from, tap = step > 0)
         }
-        // The page may also have dropped the focus as the thin bar resized it.
-        if (hidden && !typing() && keys == inputRevision.get())
-            done = ask(key, touch, from, tap = step > 0 && !done) || done
         if (step < 3) worker.postDelayed({ guarded { nudge(key, touch, from, keys, step + 1, done) } }, 450L)
     }
 
@@ -1301,13 +1309,16 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 if (asked != shortcutRevision.get()) return cycle.event(key, Change.CONTENT, now())
                 if (!Diagnostics.attempts.reserve(SystemClock.elapsedRealtime())) return waitForInput("분당 시도 제한")
                 pendingVerification = key to action
-                if (mayReturn) follow()
                 if (memory[key]?.let { it.node != field.node && !it.matches(field) } == true) focusMoved = now()
                 when (action) {
                     Action.FOCUS -> node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                     Action.CLICK -> node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     Action.PARENT -> parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     Action.TAP -> tap(field.left + field.width / 2f, field.bounds.centerY.toFloat())
+                }
+                if (mayReturn) {
+                    worker.postDelayed(::tellAgain, 50L) // The page has asked for the keyboard by then.
+                    follow()
                 }
                 // Check both the node and the actual input focus. The next pass also
                 // verifies asynchronous transitions before advancing the ladder.
