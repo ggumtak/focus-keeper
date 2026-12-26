@@ -11,6 +11,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
@@ -325,18 +326,76 @@ class KeeperServiceTest {
         assertEquals(0, send(null).first)
     }
 
+    private fun gestureOver() {
+        val last = shadowOf(service).gesturesDispatched.last()
+        last.callback().onCompleted(last.description())
+    }
+
     @Test fun theLayerIsBackRightAfterASwipe() {
         show(node(boxRect, "android.widget.EditText", edit = true, focus = true))
         FocusShadow.focused = root.getChild(0)
         set("messageBox", key to Field(null, 20, 700, 380, 760))
         call("placeLayer", key)
         assertTrue(layer.placed)
-        call("touched", BoxTouch(200f, 730f, 200f, 500f, 100, true))
+        call("touched", BoxTouch(200f, 730f, 200f, 500f, 300, true))
+        later(299)
         assertFalse(layer.placed)
-        later(500)
-        assertFalse(layer.placed)
-        later(100)
+        gestureOver()
+        later(1)
         assertTrue(layer.placed)
+        assertEquals(KeyboardGate.State.HELD, gate.state)
+    }
+
+    private fun down(code: Int, meta: Int = 0, repeat: Int = 0) =
+        KeyEvent(SystemClock.uptimeMillis(), SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN, code, repeat, meta)
+    private fun up(code: Int) = KeyEvent(0, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0)
+
+    /** How long a key was held back. The clock of the service stands still meanwhile. */
+    private fun waited(event: KeyEvent): Long {
+        val start = System.nanoTime()
+        assertFalse(call("onKeyEvent", event) as Boolean)
+        return (System.nanoTime() - start) / 1_000_000
+    }
+
+    @Test fun theFirstLettersWaitForTheTouch() {
+        show(box())
+        assertTrue(waited(down(KeyEvent.KEYCODE_A)) < 200)
+        waited(up(KeyEvent.KEYCODE_A))
+        call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
+        assertTrue(waited(down(KeyEvent.KEYCODE_C, KeyEvent.META_CTRL_ON)) < 200)
+        assertTrue(waited(down(KeyEvent.KEYCODE_DPAD_LEFT)) < 200)
+        // Android would let it go after 500 ms and repeat it after 400.
+        assertTrue(waited(down(KeyEvent.KEYCODE_A)) in 290..390)
+        assertTrue(waited(down(KeyEvent.KEYCODE_A, repeat = 1)) < 200)
+        assertTrue(waited(up(KeyEvent.KEYCODE_A)) < 200)
+        // The callback waits for the same thread as the key.
+        later(100)
+        assertTrue(waited(down(KeyEvent.KEYCODE_B)) < 200)
+        assertEquals(SHOW_MODE_AUTO, mode) // Raising it now would lose letters.
+        assertEquals(KeyboardGate.State.HELD, gate.state)
+    }
+
+    @Test fun lettersAlsoWaitWhileTheKeyboardStartsAgain() {
+        show(box())
+        call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
+        gestureOver()
+        assertEquals(SHOW_MODE_IGNORE_HARD_KEYBOARD, mode)
+        assertTrue(waited(down(KeyEvent.KEYCODE_A)) >= 290)
+        waited(up(KeyEvent.KEYCODE_A))
+        show(box(), keyboard = 300)
+        later(30)
+        assertTrue(waited(down(KeyEvent.KEYCODE_B)) < 200)
+    }
+
+    @Test fun aSwipeOrAStaleTouchHoldsNoKeyBack() {
+        show(box())
+        call("touched", BoxTouch(200f, 730f, 200f, 500f, 60, true))
+        assertTrue(waited(down(KeyEvent.KEYCODE_A)) < 200)
+        waited(up(KeyEvent.KEYCODE_A))
+        call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
+        call("cancelPending") // Nothing is left that would end the wait.
+        later(1_001)
+        assertTrue(waited(down(KeyEvent.KEYCODE_A)) < 200)
     }
 
     @Test fun aMouseOrPenGetsTheBoxToItself() {
@@ -362,10 +421,18 @@ class KeeperServiceTest {
         assertFalse(press(MotionEvent.TOOL_TYPE_FINGER, mouse, MotionEvent.BUTTON_PRIMARY)!!.finger) // Touchpad.
         assertFalse(press(MotionEvent.TOOL_TYPE_STYLUS, InputDevice.SOURCE_STYLUS)!!.finger)
         assertEquals(0, pointer)
-        assertNull(press(MotionEvent.TOOL_TYPE_MOUSE, mouse, MotionEvent.BUTTON_SECONDARY))
-        assertEquals(1, pointer)
         view.dispatchGenericMotionEvent(event(MotionEvent.ACTION_HOVER_ENTER, MotionEvent.TOOL_TYPE_STYLUS, InputDevice.SOURCE_STYLUS))
-        view.dispatchGenericMotionEvent(event(MotionEvent.ACTION_SCROLL, MotionEvent.TOOL_TYPE_MOUSE, mouse))
-        assertEquals(3, pointer)
+        assertEquals(1, pointer)
+        // The window stays, open only where the mouse is.
+        fun hole() = TouchLayer::class.java.getDeclaredField("mouse").apply { isAccessible = true }.get(own)
+        press(MotionEvent.TOOL_TYPE_FINGER, InputDevice.SOURCE_TOUCHSCREEN)
+        assertNull(hole())
+        assertNull(press(MotionEvent.TOOL_TYPE_MOUSE, mouse, MotionEvent.BUTTON_SECONDARY))
+        assertEquals(50 to 10, hole())
+        press(MotionEvent.TOOL_TYPE_FINGER, InputDevice.SOURCE_TOUCHSCREEN)
+        view.dispatchGenericMotionEvent(event(MotionEvent.ACTION_HOVER_ENTER, MotionEvent.TOOL_TYPE_MOUSE, mouse))
+        assertEquals(50 to 10, hole())
+        assertEquals(1, pointer)
+        assertTrue(own.placed)
     }
 }

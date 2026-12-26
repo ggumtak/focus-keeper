@@ -26,6 +26,8 @@ import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.core.content.ContextCompat
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 private const val EVENTS = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
@@ -35,6 +37,11 @@ private const val EVENTS = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
 internal const val GESTURE_WAIT = 60L
 /** The longest wait for Android to drop the touch layer, see whenClear. */
 private const val LAYER_WAIT = 400L
+/** The longest time keys may wait for one touch, and for the keyboard app to start again after it. */
+private const val PASS_LIMIT = 1_000L
+private const val RESTART_WAIT = 500L
+/** Android lets a key go by itself after 500 ms, but repeats one that is 400 ms old. */
+private const val KEY_WAIT = 300L
 internal const val RAISED = "raised"
 private const val FOLLOW = 200L
 private const val POINTER_REST = 3_000L
@@ -70,6 +77,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val inputRevision = AtomicLong()
     private val shortcutRevision = AtomicLong()
     private var pendingSend: ShortcutHistory.Entry? = null
+    @Volatile private var passing: Passing? = null
+    private val keysDown = mutableMapOf<Pair<Int, Int>, Long>() // Only the main thread touches this.
     private var options = ShortcutSettings()
     private val session = AtomicLong()
     private val screen = object : BroadcastReceiver() {
@@ -80,6 +89,21 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             } else {
                 wakeForeground()
             }
+        }
+    }
+
+    /** A finger touch on its way to the app. */
+    private inner class Passing {
+        private val until = now() + PASS_LIMIT
+        private val gate = CountDownLatch(1)
+        @Volatile var typed = false
+            private set
+
+        fun over() = gate.countDown()
+        fun await(end: Long) {
+            if (gate.count == 0L) return
+            typed = true
+            gate.await(minOf(end, until) - now(), TimeUnit.MILLISECONDS)
         }
     }
 
@@ -328,6 +352,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
         val down = event.action == KeyEvent.ACTION_DOWN
         val device = event.deviceId
+        waitForTouch(event, down)
         if (event.keyCode == KeyEvent.KEYCODE_CTRL_LEFT || event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT) {
             ctrlKeys.change(device, event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT, down && !event.isCanceled)
             return false
@@ -404,6 +429,21 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             false
         }
     }
+
+    /** The first keys after a touch would overtake it and land at the old cursor, or get lost while
+     * the keyboard app starts again. Android waits for this answer, and holding back the main thread
+     * keeps all keys in order. A key still down from before would repeat if its release came late. */
+    private fun waitForTouch(event: KeyEvent, down: Boolean) {
+        val code = event.deviceId to event.keyCode
+        if (!down) keysDown.remove(code)
+        if (!down || event.repeatCount > 0 || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) return
+        if (!event.isPrintingKey && event.keyCode !in editingKeys) return
+        keysDown[code] = event.eventTime
+        passing?.await(keysDown.values.min() + KEY_WAIT)
+    }
+
+    private val editingKeys = setOf(KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_FORWARD_DEL,
+        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER)
 
     /** Typing with no box focused is the clearest sign of a missed change. */
     private fun typed() {
@@ -645,11 +685,17 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
      * windows comes from the same place, so act once the layer is gone from it. */
     private fun whenClear(end: Long = now() + LAYER_WAIT, act: () -> Unit) {
         val clear = now() >= end || try {
+            freshWindows()
             windows.orEmpty().none { it.title?.toString() == TOUCH_LAYER }
         } catch (_: Exception) {
             true
         }
         if (clear) act() else worker.postDelayed({ guarded { whenClear(end, act) } }, 20L)
+    }
+
+    /** Android tells of a change in the window list only 80 ms later, and not while a key waits. */
+    private fun freshWindows() {
+        if (Build.VERSION.SDK_INT >= 33) clearCache()
     }
 
     private fun removeLayer() = protect("터치 감지") {
@@ -691,6 +737,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     /** Repeats the touch in the app first, so it can never land on a key, then brings the keyboard up. */
     private fun touched(touch: BoxTouch) = guarded {
+        val pass = Passing()
+        if (touch.finger && !touch.moved) passing = pass
         val stamp = revision.get()
         val keys = inputRevision.get()
         val key = current
@@ -708,34 +756,61 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 false
             }
         val from = messageBox?.second?.bounds
-        val time = touch.duration.coerceIn(40L, 3_000L)
+        val time = if (touch.long || touch.moved) touch.duration.coerceAtMost(3_000L) else 40L
         val path = Path().apply {
             moveTo(touch.x, touch.y)
             if (touch.moved) lineTo(touch.endX, touch.endY)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, GESTURE_WAIT, time)).build()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, time)).build()
         Diagnostics.touched(onBox)
-        fun raise() = guarded {
-            if (onBox && key != null && stamp == revision.get() && gate.state == KeyboardGate.State.HELD) {
-                cycle.typing()
-                val raised = raiseKeyboard()
-                Diagnostics.raised(raised)
-                if (raised && !touch.long) worker.postDelayed({ guarded { nudge(key, touch, from, keys) } }, 250L)
+        fun raise(): Boolean {
+            if (!onBox || key == null || stamp != revision.get() || gate.state != KeyboardGate.State.HELD) return false
+            cycle.typing()
+            // Already writing on the physical keyboard, which would lose letters now.
+            if (pass.typed) return false
+            val raised = raiseKeyboard()
+            Diagnostics.raised(raised)
+            if (raised && !touch.long) worker.postDelayed({ guarded { nudge(key, touch, from, keys) } }, 250L)
+            return raised
+        }
+        var passed = false
+        var away = 0L
+        fun done() = guarded {
+            if (passed) return@guarded
+            passed = true
+            // Watch again at once, unless something else needs the way clear.
+            if (touch.finger && layerRest == away) {
+                layerRest = now()
+                worker.removeCallbacks(restoreLayer)
+                worker.post(restoreLayer)
             }
+            if (raise()) letKeysGo(pass) else pass.over()
         }
         val callback = object : GestureResultCallback() {
-            override fun onCompleted(description: GestureDescription?) = raise()
-            override fun onCancelled(description: GestureDescription?) = raise()
+            override fun onCompleted(description: GestureDescription?) = done()
+            override fun onCancelled(description: GestureDescription?) = done()
         }
         whenClear {
             layerRest = rest
             // Another app came up meanwhile. The touch was not meant for it.
             val front = frontApp()
-            if (app != null && front != null && front != app) return@whenClear lowerLayer()
+            if (app != null && front != null && front != app) {
+                pass.over()
+                return@whenClear lowerLayer()
+            }
             lowerLayer(if (touch.finger) time else POINTER_REST)
-            if (!dispatchGesture(gesture, callback, worker)) raise()
+            away = layerRest
+            if (!dispatchGesture(gesture, callback, worker)) done()
+            // A key that waits holds up the callback too.
+            else worker.postDelayed({ if (pass.typed) done() }, time + 40L)
         }
+    }
+
+    private fun letKeysGo(pass: Passing, end: Long = now() + RESTART_WAIT) {
+        freshWindows()
+        if (now() >= end || showing()) pass.over()
+        else worker.postDelayed({ guarded { letKeysGo(pass, end) } }, 20L)
     }
 
     /** Null while Android cannot say. */
@@ -1174,6 +1249,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         session.incrementAndGet()
         shortcuts.clear()
         ctrlKeys.clear()
+        keysDown.clear()
         revision.incrementAndGet()
         if (!::worker.isInitialized) return
         worker.removeCallbacksAndMessages(null)
