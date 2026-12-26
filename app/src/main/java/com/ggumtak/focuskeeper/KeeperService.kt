@@ -864,7 +864,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     /** Null while Android cannot say. */
     private fun frontApp(): String? = try {
         rootInActiveWindow?.let { root ->
-            try { root.packageName?.toString() } finally { root.release() }
+            try { root.packageName?.toString()?.let(AppAliases::canonical) } finally { root.release() }
         }
     } catch (_: Exception) {
         null
