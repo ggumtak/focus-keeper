@@ -177,7 +177,10 @@ internal class TouchLayer(
                     single = true
                     // A touchpad also reports a finger, but as a mouse.
                     finger = byFinger(event)
-                    if (finger) mouse = null
+                    if (finger && mouse != null) {
+                        mouse = null
+                        makeHole()
+                    }
                     val near = mouseAt(event)
                     // Repeating this as a touch would do something else.
                     if (event.buttonState and (MotionEvent.BUTTON_SECONDARY or MotionEvent.BUTTON_TERTIARY) != 0) {

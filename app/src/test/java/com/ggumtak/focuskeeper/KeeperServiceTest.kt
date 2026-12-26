@@ -341,6 +341,59 @@ class KeeperServiceTest {
         show(box(), keyboard = 300)
         assertEquals(KeyboardGate.State.OPEN, lost(200))
         assertEquals(KeyboardGate.State.HELD, lost(300))
+        // The box is back, and only the whole read shows it.
+        show(node(boxRect, "android.widget.EditText", edit = true, focus = true), keyboard = 300)
+        assertEquals(KeyboardGate.State.OPEN, lost(3_000))
+        assertEquals(0L, get<Long>("lostAt"))
+    }
+
+    @Test fun aPageThatLeavesTheBoxOutIsNotReadNonstop() {
+        show(keyboard = 300)
+        val cycle = get<FocusCycle>("cycle")
+        for ((ago, state) in listOf(100L to KeyboardGate.State.OPEN, 1_000L to KeyboardGate.State.OPEN, 2_000L to KeyboardGate.State.HELD)) {
+            cycle.reset(key)
+            cycle.event(key, Change.CONTENT, SystemClock.uptimeMillis() - 5_000) // Its deadline is long over.
+            gate.open(SystemClock.uptimeMillis())
+            gate.closed(SystemClock.uptimeMillis(), showing = true)
+            set("lostAt", SystemClock.uptimeMillis() - ago)
+            call("inspect", key, get<AtomicLong>("revision").get())
+            assertEquals(state, gate.state)
+            assertTrue(cycle.due!! >= SystemClock.uptimeMillis() + 400)
+        }
+    }
+
+    @Test fun theKeyboardStaysDownIfAnotherAppCameUp() {
+        fun other(front: Boolean = true) = listOf(window(9, AccessibilityWindowInfo.TYPE_APPLICATION, Rect(0, 0, 411, 891), 5,
+            node(Rect(0, 0, 411, 891), "android.widget.FrameLayout").apply { packageName = "com.other" }, front))
+        fun touch() = call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
+        // Between the touch and the keyboard.
+        show(box())
+        touch()
+        gestureOver()
+        later(50)
+        FocusShadow.shown = ::other
+        later(60)
+        assertEquals(SHOW_MODE_AUTO, mode)
+        // Right after it was allowed.
+        show(box())
+        touch()
+        gestureOver()
+        later(100)
+        assertEquals(SHOW_MODE_IGNORE_HARD_KEYBOARD, mode)
+        FocusShadow.shown = ::other
+        later(20)
+        assertEquals(SHOW_MODE_AUTO, mode)
+        // Before the touch was passed on: it goes nowhere, and no key waits for it.
+        show(box())
+        val chat = FocusShadow.shown
+        FocusShadow.shown = { chat() + window(10, AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY, boxRect, 6, null, false)
+            .apply { shadowOf(this).setTitle(TOUCH_LAYER) } }
+        val before = gestures
+        touch()
+        FocusShadow.shown = ::other
+        later(20)
+        assertEquals(before, gestures)
+        assertTrue(waited(down(KeyEvent.KEYCODE_A)) < 200)
     }
 
     private fun gestureOver() {
@@ -391,6 +444,25 @@ class KeeperServiceTest {
         later(1_000)
         assertEquals(SHOW_MODE_AUTO, mode) // Raising it now would lose letters.
         assertEquals(KeyboardGate.State.HELD, gate.state)
+    }
+
+    @Test fun aKeyStillDownFromBeforeShortensTheWait() {
+        show(box())
+        val held = down(KeyEvent.KEYCODE_A)
+        waited(held)
+        later(200)
+        call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
+        // Its release must come through before Android repeats it.
+        assertTrue(waited(down(KeyEvent.KEYCODE_B)) in 40..200)
+    }
+
+    @Test @Config(sdk = [32]) fun olderAndroidHoldsNoKeyBack() {
+        show(box())
+        call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
+        assertTrue(waited(down(KeyEvent.KEYCODE_A)) < 200)
+        gestureOver()
+        later(1)
+        assertEquals(SHOW_MODE_IGNORE_HARD_KEYBOARD, mode)
     }
 
     @Test fun lettersAlsoWaitWhileTheKeyboardStartsAgain() {
@@ -468,6 +540,11 @@ class KeeperServiceTest {
         view.dispatchGenericMotionEvent(event(MotionEvent.ACTION_HOVER_ENTER, MotionEvent.TOOL_TYPE_MOUSE, mouse))
         assertEquals(50 to 10, hole())
         assertEquals(1, pointer)
+        // A finger on the box closes the hole, even if it does not end as a tap.
+        view.dispatchTouchEvent(event(MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_FINGER, InputDevice.SOURCE_TOUCHSCREEN))
+        view.dispatchTouchEvent(event(MotionEvent.ACTION_CANCEL, MotionEvent.TOOL_TYPE_FINGER, InputDevice.SOURCE_TOUCHSCREEN))
+        assertNull(hole())
+        view.dispatchGenericMotionEvent(event(MotionEvent.ACTION_HOVER_ENTER, MotionEvent.TOOL_TYPE_MOUSE, mouse))
         // A click in the hole leaves it, a finger elsewhere closes it.
         view.dispatchTouchEvent(event(MotionEvent.ACTION_OUTSIDE, MotionEvent.TOOL_TYPE_MOUSE, mouse))
         assertEquals(50 to 10, hole())

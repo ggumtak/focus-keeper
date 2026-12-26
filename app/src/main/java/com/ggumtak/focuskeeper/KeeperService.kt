@@ -42,6 +42,8 @@ private const val PASS_LIMIT = 1_000L
 private const val RESTART_WAIT = 500L
 /** Time after the touch for a first letter to show that the on-screen keyboard is not wanted. */
 private const val QUIET = 100L
+/** Older Android cannot read the window list afresh, so a key that waits would hold up the touch too. */
+private val keysCanWait = Build.VERSION.SDK_INT >= 33
 /** Android lets a key go by itself after 500 ms, but repeats one that is 400 ms old. */
 private const val KEY_WAIT = 300L
 internal const val RAISED = "raised"
@@ -741,7 +743,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     /** Repeats the touch in the app first, so it can never land on a key, then brings the keyboard up. */
     private fun touched(touch: BoxTouch) = guarded {
         val pass = Passing()
-        if (touch.finger && !touch.moved) passing = pass
+        if (touch.finger && !touch.moved && keysCanWait) passing = pass
         val stamp = revision.get()
         val keys = inputRevision.get()
         val key = current
@@ -780,9 +782,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             pass.hold()
             // Whoever already writes on the physical keyboard would only lose letters to the change.
             val raised = onBox && !pass.typed && key != null && stamp == revision.get() &&
-                gate.state == KeyboardGate.State.HELD && raiseKeyboard().also(Diagnostics::raised)
+                gate.state == KeyboardGate.State.HELD && inFront(key) && raiseKeyboard().also(Diagnostics::raised)
             if (raised && !touch.long) worker.postDelayed({ guarded { nudge(key!!, touch, from, keys) } }, 250L)
-            if (raised) return@guarded letKeysGo(pass)
+            if (raised) return@guarded letKeysGo(pass, app)
             pass.over()
             watchAgain()
         }
@@ -792,7 +794,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             pass.over()
             if (!onBox) return watchAgain()
             cycle.typing()
-            worker.postDelayed(::raise, QUIET)
+            worker.postDelayed(::raise, if (keysCanWait) QUIET else 0L)
         }
         val callback = object : GestureResultCallback() {
             override fun onCompleted(description: GestureDescription?) = done()
@@ -814,10 +816,24 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         }
     }
 
-    private fun letKeysGo(pass: Passing, end: Long = now() + RESTART_WAIT) {
+    /** The keyboard would come up in whatever is in front by now. */
+    private fun inFront(key: WindowKey): Boolean {
+        readAfresh()
+        val front = resolveWindow(packages, key) ?: return false
+        front.root.release()
+        return front.key == key && available(key)
+    }
+
+    /** While the keyboard comes up, the keys wait and leaving the app takes it back at once. */
+    private fun letKeysGo(pass: Passing, app: String?, end: Long = now() + RESTART_WAIT) {
         readAfresh()
         if (now() >= end || showing()) pass.over()
-        else worker.postDelayed({ guarded { letKeysGo(pass, end) } }, 20L)
+        val front = frontApp()
+        if (app != null && front != null && front != app) {
+            pass.over()
+            return releaseKeyboard()
+        }
+        if (now() < end) worker.postDelayed({ guarded { letKeysGo(pass, app, end) } }, 20L)
     }
 
     /** Null while Android cannot say. */
@@ -1081,6 +1097,12 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         cycle.pause()
     }
 
+    /** Without this the deadline of an earlier change could already be over, and the page be read nonstop. */
+    private fun lookAgain(key: WindowKey) {
+        cycle.pause()
+        cycle.event(key, Change.CONTENT, now())
+    }
+
     private fun waitForInput(reason: String, missing: Boolean = false) {
         Diagnostics.checked(reason)
         cycle.recheck(now(), missing)
@@ -1146,16 +1168,20 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (gate.state == KeyboardGate.State.OPEN) {
                 // A web page may report no focus for a moment while the keyboard resizes it.
                 if (lostAt == 0L) lostAt = now()
-                if (now() - lostAt < 300) return cycle.event(key, Change.CONTENT, now())
+                if (now() - lostAt < 300) return lookAgain(key)
                 read = true
                 readAfresh()
                 scan.run()
                 if (ticket != revision.get()) return cycle.pause()
                 if (scan.textFocused) return foundFocus(key, scan.remembered)
                 // A long page is read again piece by piece, and the box may be missing for longer than that.
-                if (scan.fields.none { !it.search } && now() - lostAt < 2_000) return cycle.event(key, Change.CONTENT, now())
+                if (scan.fields.none { !it.search } && now() - lostAt < 2_000) return lookAgain(key)
                 // Focus left the box, so what follows is this app's doing, not the user's finger.
-                if (!typing()) lowerKeyboard()
+                if (!typing()) {
+                    lowerKeyboard()
+                    // The box gets the focus back only once the keyboard may not follow it any more.
+                    return lookAgain(key)
+                }
             }
             if (!Diagnostics.attempts.available(SystemClock.elapsedRealtime())) return waitForInput("분당 시도 제한")
             if (!read) scan.run()
