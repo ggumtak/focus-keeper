@@ -650,6 +650,7 @@ class KeeperServiceTest {
         // A login box the app opened keeps it.
         var focused = 0
         val login = node(Rect(20, 300, 310, 360), "android.widget.EditText", edit = true, focus = true)
+        NodeShadow.onRefresh = { if (FocusShadow.focused === login && it !== login) it.isFocused = false }
         shadowOf(chat(700, true, "hi", sent = { FocusShadow.focused = login; true })).setOnPerformActionListener { action, _ ->
             if (action == AccessibilityNodeInfo.ACTION_FOCUS) focused++
             true
