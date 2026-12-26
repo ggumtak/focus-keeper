@@ -377,7 +377,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (down && event.repeatCount == 0) inputRevision.incrementAndGet()
         if (key == ShortcutKey.OTHER) {
             if (down && event.repeatCount == 0 && event.isPrintingKey) typed()
-            return false
+            return down && hidesAlt(event)
         }
         val modifiers = ctrlKeys.modifiers(device, KeyEvent.normalizeMetaState(event.metaState))
         val repeat = event.repeatCount > 0
@@ -433,6 +433,20 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             Diagnostics.failure("키 필터", error)
             false
         }
+    }
+
+    /** The arrow of a scroll shortcut never reaches the app, so its Alt would seem to be pressed alone,
+     * and Gboard opens fully on that. Other keys still say that Alt is held. Its release does go
+     * through, as Android waits for it after Alt+Tab. The right one may switch the language in other
+     * keyboard apps. */
+    private fun hidesAlt(event: KeyEvent): Boolean {
+        val right = event.keyCode == KeyEvent.KEYCODE_ALT_RIGHT
+        if (!right && event.keyCode != KeyEvent.KEYCODE_ALT_LEFT) return false
+        if (!touchOnly || !attached || !options.scroll || options.ctrl || event.isCtrlPressed || event.isMetaPressed ||
+            !power.isInteractive || keyguard.isKeyguardLocked || right && !usesGboard()) return false
+        val front = resolveWindow(packages) ?: return false
+        front.root.release()
+        return available(front.key)
     }
 
     /** The first keys after a touch would overtake it and land at the old cursor, or get lost while

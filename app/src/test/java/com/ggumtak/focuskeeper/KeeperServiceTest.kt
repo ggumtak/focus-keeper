@@ -554,6 +554,41 @@ class KeeperServiceTest {
         return (System.nanoTime() - start) / 1_000_000
     }
 
+    /** Gboard opens fully when Alt seems to be pressed alone. */
+    @Test fun theAltOfAScrollShortcutNeverSeemsToBePressedAlone() {
+        show(box())
+        fun taken(event: KeyEvent) = call("onKeyEvent", event) as Boolean
+        fun altDown(more: Int = 0) = taken(down(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON or more))
+        assertTrue(altDown())
+        assertTrue(taken(down(KeyEvent.KEYCODE_DPAD_UP, KeyEvent.META_ALT_ON)))
+        assertTrue(taken(up(KeyEvent.KEYCODE_DPAD_UP)))
+        // Every other key goes through, and says itself that Alt is held.
+        assertFalse(taken(down(KeyEvent.KEYCODE_TAB, KeyEvent.META_ALT_ON)))
+        assertFalse(taken(up(KeyEvent.KEYCODE_TAB)))
+        // Android waits for the release after Alt+Tab, and nothing may think that Alt is still held.
+        assertFalse(taken(up(KeyEvent.KEYCODE_ALT_LEFT)))
+        // The right one may switch the language, but not in Gboard.
+        for (gboard in listOf(false, true)) {
+            Settings.Secure.putString(service.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD,
+                if (gboard) "com.google.android.inputmethod.latin/.Ime" else "com.other/.Ime")
+            assertEquals(gboard, taken(down(KeyEvent.KEYCODE_ALT_RIGHT, KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON)))
+            assertFalse(taken(up(KeyEvent.KEYCODE_ALT_RIGHT)))
+        }
+        // Only for a shortcut that needs it, and only in a chosen app.
+        assertFalse(altDown(KeyEvent.META_CTRL_ON))
+        assertFalse(altDown(KeyEvent.META_META_ON))
+        for (other in listOf(ShortcutSettings(scroll = false), ShortcutSettings(ctrl = true))) {
+            set("options", other)
+            assertFalse(altDown())
+        }
+        set("options", ShortcutSettings())
+        set("touchOnly", false)
+        assertFalse(altDown())
+        set("touchOnly", true)
+        set("packages", setOf("com.other"))
+        assertFalse(altDown())
+    }
+
     @Test fun theFirstLettersWaitForTheTouch() {
         show(box())
         assertTrue(waited(down(KeyEvent.KEYCODE_A)) < 200)
