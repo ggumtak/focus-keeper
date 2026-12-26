@@ -6,6 +6,7 @@ import android.accessibilityservice.AccessibilityService.SHOW_MODE_HIDDEN
 import android.accessibilityservice.AccessibilityService.SHOW_MODE_IGNORE_HARD_KEYBOARD
 import android.graphics.Rect
 import android.graphics.Region
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -15,6 +16,7 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import java.time.Duration
@@ -35,6 +37,7 @@ import org.robolectric.annotation.Implements
 import org.robolectric.annotation.RealObject
 import org.robolectric.shadows.ShadowAccessibilityNodeInfo
 import org.robolectric.shadows.ShadowAccessibilityService
+import org.robolectric.shadows.ShadowSoftKeyboardController
 import org.robolectric.shadows.ShadowView
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
@@ -72,6 +75,14 @@ class NodeShadow : ShadowAccessibilityNodeInfo() {
     }
 }
 
+/** Counts how often the way the keyboard shows is set. */
+@Implements(AccessibilityService.SoftKeyboardController::class)
+class ModeShadow : ShadowSoftKeyboardController() {
+    @Implementation public override fun setShowMode(showMode: Int): Boolean = super.setShowMode(showMode).also { changes++ }
+
+    companion object { var changes = 0 }
+}
+
 /** Views have no window here, so this takes what the layer tells Android about its hole. */
 @Implements(View::class)
 class LayerShadow : ShadowView() {
@@ -85,7 +96,7 @@ class LayerShadow : ShadowView() {
 /** The service on a made-up screen: 411 x 891 dp, the chat box near the bottom. */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE) // Otherwise regions are always empty.
-@Config(sdk = [35], application = KeeperApp::class, shadows = [FocusShadow::class, NodeShadow::class], qualifiers = "w411dp-h891dp")
+@Config(sdk = [35], application = KeeperApp::class, shadows = [FocusShadow::class, NodeShadow::class, ModeShadow::class], qualifiers = "w411dp-h891dp")
 class KeeperServiceTest {
     private val app = "com.chat"
     private val key = WindowKey(app, -1)
@@ -119,7 +130,7 @@ class KeeperServiceTest {
 
     private fun window(id: Int, type: Int, r: Rect, layer: Int, content: AccessibilityNodeInfo?, front: Boolean) =
         AccessibilityWindowInfo.obtain().also {
-            ReflectionHelpers.callInstanceMethod<Unit>(it, "setRegionInScreen", ClassParameter.from(Region::class.java, Region(r)))
+            if (Build.VERSION.SDK_INT >= 30) ReflectionHelpers.callInstanceMethod<Unit>(it, "setRegionInScreen", ClassParameter.from(Region::class.java, Region(r)))
             shadowOf(it).run {
                 setId(id); setType(type); setBoundsInScreen(r); setLayer(layer); setRoot(content); setFocused(front); setActive(front)
             }
@@ -893,13 +904,150 @@ class KeeperServiceTest {
         set("messageBox", key to Field(null, 20, 700, 380, 760))
         call("placeLayer", key)
         assertTrue(layer.placed)
-        call("touched", BoxTouch(200f, 730f, 200f, 500f, 300, true))
-        later(299)
+        call("touched", BoxTouch(200f, 730f, 200f, 500f, 900, true))
+        later(59)
         assertFalse(layer.placed)
+        // The app has its first part by now, so the rest goes there too. The next touch must not.
+        later(1)
+        assertTrue(layer.placed)
         gestureOver()
         later(1)
         assertTrue(layer.placed)
         assertEquals(KeyboardGate.State.HELD, gate.state)
+        // A tap is over sooner, and nothing may cover it.
+        call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
+        later(99)
+        assertFalse(layer.placed)
+    }
+
+    @Test fun theLayerFollowsABoxThatLostTheFocusToAScroll() {
+        for (page in listOf(false, true)) {
+            val field = node(Rect(20, 640, 380, 700), "android.widget.EditText", edit = true, focus = true)
+            show(field, node(Rect(0, 0, 400, 600), "android.webkit.WebView"), keyboard = 60)
+            FocusShadow.focused = root.getChild(0)
+            call("refreshBox", key)
+            assertEquals(640, get<Pair<WindowKey, Field>>("messageBox").second.top)
+            // The scroll takes the focus, the bar closes and the box comes down.
+            FocusShadow.focused = if (page) root.getChild(1) else null
+            NodeShadow.onRefresh = {
+                if (it.className.contains("EditText")) {
+                    it.setBoundsInScreen(boxRect)
+                    it.isFocused = false
+                }
+            }
+            call("refreshBox", key)
+            call("placeLayer", key)
+            NodeShadow.onRefresh = {}
+            assertEquals(boxRect.top, get<Pair<WindowKey, Field>>("messageBox").second.top)
+            assertTrue(layer.placed)
+            assertEquals(KeyboardGate.State.HELD, gate.state)
+            // One that is hidden or not the message box any more says nothing.
+            val here = get<Pair<WindowKey, Field>>("messageBox")
+            for (gone in listOf(true, false)) {
+                set("messageBox", if (gone) here else key to Field(null, 20, 300, 380, 360).also { it.node = 7 })
+                NodeShadow.onRefresh = {
+                    if (it.className.contains("EditText")) {
+                        it.setBoundsInScreen(Rect(20, 500, 380, 560))
+                        it.isVisibleToUser = !gone
+                    }
+                }
+                call("refreshBox", key)
+                NodeShadow.onRefresh = {}
+                assertEquals("$gone", if (gone) boxRect.top else 300, get<Pair<WindowKey, Field>>("messageBox").second.top)
+            }
+            // Once the box is gone, its old node counts no more.
+            set("messageBox", null)
+            call("refreshBox", key)
+            assertNull(get<Any?>("messageBox"))
+        }
+    }
+
+    @Test fun aScrollMakesTheServiceFollowTheBox() {
+        for (state in listOf(KeyboardGate.State.HELD, KeyboardGate.State.OPEN)) {
+            show(box())
+            if (state == KeyboardGate.State.OPEN) call("raiseKeyboard")
+            set("followUntil", 0L)
+            call("scrolled", AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_SCROLLED), key)
+            main.runOneTask()
+            assertEquals(state == KeyboardGate.State.HELD, get<Long>("followUntil") > SystemClock.uptimeMillis())
+        }
+    }
+
+    /** How often the change is repeated when the box gets the focus back [wait] ms after it was made. */
+    private fun repeats(wait: Long, keyboard: Int = 0, reset: Boolean = false, tap: Boolean = false): Int {
+        Diagnostics.attempts.count(Long.MAX_VALUE)
+        show(box())
+        set("typedAt", -60_000L)
+        assertEquals(true, call("raiseKeyboard"))
+        call("lowerKeyboard")
+        if (reset) call("cancelPending")
+        later(wait)
+        val field = box()
+        shadowOf(field).setOnPerformActionListener { _, _ -> true }
+        show(field, keyboard = keyboard)
+        set("typedAt", -60_000L)
+        worker().removeCallbacksAndMessages(null)
+        get<FocusCycle>("cycle").apply {
+            reset(key)
+            event(key, Change.CONTENT, SystemClock.uptimeMillis() - 5_000)
+            if (tap) {
+                ReflectionHelpers.setField(this, "target", field.field())
+                ReflectionHelpers.setField(this, "stage", Action.TAP)
+            }
+        }
+        val before = ModeShadow.changes
+        val taps = gestures
+        call("inspect", key, get<AtomicLong>("revision").get())
+        assertEquals(if (tap) 1 else 0, gestures - taps)
+        later(if (tap) 169 else 49)
+        assertEquals(0, ModeShadow.changes - before)
+        later(1)
+        assertEquals(SHOW_MODE_AUTO, mode)
+        assertEquals(KeyboardGate.State.HELD, gate.state)
+        return (ModeShadow.changes - before) / 2
+    }
+    private fun worker() = get<Handler>("worker")
+    private val gboard = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME"
+
+    @Test fun theChangeIsRepeatedWhenTheBoxGetsTheFocusBack() {
+        assertEquals(1, repeats(3_000))
+        assertTrue(get("untold"))
+        assertEquals(1, repeats(3_000, keyboard = 60)) // The bar is there, so the keyboard app was told.
+        assertFalse(get("untold"))
+        for (reset in listOf(false, true)) {
+            assertEquals("$reset", 1, repeats(3_000, reset = reset))
+            assertEquals("$reset", 0, repeats(13_000, reset = reset))
+        }
+    }
+
+    @Test fun aTapTakesLongerToReachTheBox() = assertEquals(1, repeats(3_000, tap = true))
+
+    @Test @Config(sdk = [29]) fun android10TellsEveryKeyboardAppAtOnce() {
+        show(box())
+        for (ime in listOf(gboard, "com.other/.Keyboard")) {
+            Settings.Secure.putString(service.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD, ime)
+            assertEquals(ime, 0, repeats(3_000))
+            assertEquals(ime, ime == gboard, get("mayReturn"))
+        }
+    }
+
+    @Test fun aKeyboardThatWasNotToldYetGoesAgainWithEveryKeyboardApp() {
+        for (ime in listOf(gboard, "com.other/.Keyboard")) for (wait in listOf(3_000L, 13_000L)) {
+            show(box())
+            Settings.Secure.putString(service.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD, ime)
+            set("typedAt", 0L)
+            assertEquals(true, call("raiseKeyboard"))
+            call("lowerKeyboard") // It is hidden by now.
+            later(wait)
+            // Whoever opens it much later in another keyboard app wants it.
+            assertEquals("$ime $wait", ime == gboard || wait < 12_000, get<Boolean>("mayReturn"))
+            show(box(), keyboard = 900)
+            set("typedAt", 0L)
+            call("settleReturn")
+            assertFalse(get<Boolean>("mayReturn")) // Only once.
+            assertEquals(SHOW_MODE_AUTO, mode)
+            assertEquals(KeyboardGate.State.HELD, gate.state)
+        }
     }
 
     private fun down(code: Int, meta: Int = 0, repeat: Int = 0) =

@@ -49,6 +49,9 @@ private const val KEY_WAIT = 300L
 internal const val RAISED = "raised"
 private const val FOLLOW = 200L
 private const val POINTER_REST = 3_000L
+/** Since version 11 Android tells hidden apps of a changed setting only after 10 s. */
+private const val NEWS_WAIT = 12_000L
+private const val BEGUN = 60L // By then the app has the first part of a repeated touch.
 
 /** Older versions cannot raise the keyboard beside a physical one. */
 internal val touchKeyboardSupported = Build.VERSION.SDK_INT >= 29
@@ -136,6 +139,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var seenWindows: List<WindowMark>? = null
     private var skipped = 0
     private var messageBox: Pair<WindowKey, Field>? = null
+    private var lastBox: AccessibilityNodeInfo? = null // The same box, to ask it where it is.
     private val cycle = FocusCycle()
     private var retryMissing = true
     private val runCheck = Runnable(::check)
@@ -555,15 +559,19 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         watch(FOLLOW)
     }
 
-    /** The keyboard moves the box without telling this service, so follow the focused box. */
+    /** The keyboard moves the box without telling this service, so follow the focused box. A scroll
+     * often takes the focus and the keyboard away, and then the same box comes down on its own. */
     private fun refreshBox(key: WindowKey) {
-        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
-        try {
-            if (!key.owns(node) || !node.refresh()) return
-            if (node.inputCandidate()) aim(key, node.field()) else if (node.acceptsText()) messageBox = null
-        } finally {
-            node.release()
+        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && key.owns(focused) && focused.refresh() && focused.acceptsText()) {
+            if (focused.inputCandidate()) aim(key, focused.field()) else messageBox = null
+            lastBox?.release()
+            lastBox = focused.takeIf { messageBox != null }
+            return if (lastBox == null) focused.release() else Unit
         }
+        focused?.release() // A web page has the focus itself once its box lost it.
+        val box = lastBox?.takeIf { it.hashCode() == messageBox?.second?.node && key.owns(it) } ?: return
+        if (box.refresh() && box.isVisibleToUser && box.inputCandidate()) aim(key, box.field())
     }
 
     /**
@@ -616,11 +624,14 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (gate.state != KeyboardGate.State.OPEN) return
         gate.hold()
         sent = false
-        mayReturn = !showing() && usesGboard()
+        mayReturn = !showing() && (Build.VERSION.SDK_INT >= 30 || usesGboard())
         if (softKeyboardController.showMode == SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         updatePrefs.edit().remove(RAISED).apply()
-        if (mayReturn) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
+        untold = mayReturn && Build.VERSION.SDK_INT >= 30
+        worker.removeCallbacks(settled)
+        worker.postDelayed(settled, NEWS_WAIT)
+        if (mayReturn && usesGboard()) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
         follow()
         worker.postDelayed(::wakeForeground, 700L) // The page changes size, which may drop the focus.
     }
@@ -668,13 +679,28 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (tries > 1) worker.postDelayed({ protect("화면 키보드") { returnNow(tries - 1, came) } }, 200L)
     }
 
-    /** Repeating the change while Gboard is fully open makes it stay down. Only once, as the user
-     * may also open it from its own bar. */
+    private var untold = false
+    private val settled = Runnable {
+        untold = false
+        if (!usesGboard()) mayReturn = false
+    }
+
+    /** Android tells a keyboard app of the change at once while it is on screen, but up to 10 s later
+     * while it is hidden. Until then it would still come up fully as soon as the box has the focus
+     * again, and Gboard also later. Repeating the change once it is asked to come up stops that. */
+    private fun tellAgain() = protect("화면 키보드") {
+        if (mayReturn && gate.state == KeyboardGate.State.HELD && !typing()) {
+            if (keyboardHeight() > 0) untold = false // It hears of this one at once.
+            softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
+            softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+        }
+    }
+
+    /** It came up fully all the same. Only once, as the user may also open it from its own bar. */
     private fun settleReturn() {
         if (!mayReturn || gate.state != KeyboardGate.State.HELD || typing() || !showing()) return
+        tellAgain()
         mayReturn = false
-        softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
-        softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         follow()
     }
 
@@ -838,6 +864,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (!dispatchGesture(gesture, callback, worker)) done()
             // A key that waits holds up the callback too.
             else worker.postDelayed({ if (pass.typed) done() }, time + 40L)
+            // A swipe is repeated as slowly as it was made, and the next touch may come before it ends.
+            // Android sends the rest of a touch where it began, so the layer need not stay away for it.
+            if (touch.moved) worker.postDelayed(::watchAgain, BEGUN)
         }
     }
 
@@ -1072,6 +1101,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         worker.post {
             guarded {
                 cycle.moved(current?.takeIf { it.app == key.app } ?: key, time, raisesKeyboard = !attached)
+                if (gate.state == KeyboardGate.State.HELD && now() >= followUntil) follow()
                 schedule()
             }
         }
@@ -1298,6 +1328,11 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     Action.PARENT -> parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     Action.TAP -> tap(field.left + field.width / 2f, field.bounds.centerY.toFloat())
                 }
+                if (untold) {
+                    // The page has asked for the keyboard by then. A tap takes 120 ms itself.
+                    worker.postDelayed(::tellAgain, if (action == Action.TAP) 170L else 50L)
+                    follow()
+                }
                 // Check both the node and the actual input focus. The next pass also
                 // verifies asynchronous transitions before advancing the ladder.
                 if (node.refresh() && node.isFocused && node.inputCandidate()) {
@@ -1348,6 +1383,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 pendingVerification = null
                 memory.clear()
                 messageBox = null
+                lastBox?.release()
+                lastBox = null
+                if (untold) worker.postDelayed(settled, NEWS_WAIT)
                 releaseKeyboard()
                 cycle.reset()
             }
