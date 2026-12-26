@@ -629,9 +629,10 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (softKeyboardController.showMode == SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         updatePrefs.edit().remove(RAISED).apply()
+        untold = mayReturn
         worker.removeCallbacks(settled)
+        worker.postDelayed(settled, NEWS_WAIT)
         if (mayReturn && usesGboard()) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
-        else worker.postDelayed(settled, NEWS_WAIT)
         follow()
         worker.postDelayed(::wakeForeground, 700L) // The page changes size, which may drop the focus.
     }
@@ -679,7 +680,11 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (tries > 1) worker.postDelayed({ protect("화면 키보드") { returnNow(tries - 1, came) } }, 200L)
     }
 
-    private val settled = Runnable { mayReturn = false }
+    private var untold = false
+    private val settled = Runnable {
+        untold = false
+        if (!usesGboard()) mayReturn = false
+    }
 
     /** Android tells a keyboard app of the change at once while it is on screen, but up to 10 s later
      * while it is hidden. Until then it would still come up fully as soon as the box has the focus
@@ -1342,7 +1347,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     Action.PARENT -> parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     Action.TAP -> tap(field.left + field.width / 2f, field.bounds.centerY.toFloat())
                 }
-                if (mayReturn) {
+                if (untold) {
                     worker.postDelayed(::tellAgain, 50L) // The page has asked for the keyboard by then.
                     follow()
                 }
