@@ -909,6 +909,23 @@ class KeeperServiceTest {
         assertFalse(layer.placed)
     }
 
+    @Test fun theLayerFollowsABoxThatLostTheFocusToAScroll() {
+        val field = node(Rect(20, 640, 380, 700), "android.widget.EditText", edit = true, focus = true)
+        show(field, keyboard = 60)
+        FocusShadow.focused = root.getChild(0)
+        call("refreshBox", key)
+        assertEquals(640, get<Pair<WindowKey, Field>>("messageBox").second.top)
+        // The scroll takes the focus, the bar closes and the box comes down.
+        FocusShadow.focused = null
+        NodeShadow.onRefresh = { it.setBoundsInScreen(boxRect); it.isFocused = false }
+        call("refreshBox", key)
+        call("placeLayer", key)
+        NodeShadow.onRefresh = {}
+        assertEquals(boxRect.top, get<Pair<WindowKey, Field>>("messageBox").second.top)
+        assertTrue(layer.placed)
+        assertEquals(KeyboardGate.State.HELD, gate.state)
+    }
+
     /** After a scroll the page still tells the place the box had before the thin bar opened. */
     @Test fun aBoxThatThePageShowsLateIsLookedForOnceMore() {
         fun late() = node(Rect(20, 500, 380, 560), "android.widget.EditText", edit = true, focus = true)

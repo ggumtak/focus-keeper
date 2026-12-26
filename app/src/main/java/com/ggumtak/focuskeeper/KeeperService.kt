@@ -140,6 +140,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var seenWindows: List<WindowMark>? = null
     private var skipped = 0
     private var messageBox: Pair<WindowKey, Field>? = null
+    private var lastBox: AccessibilityNodeInfo? = null // The same box, to ask it where it is.
     private val cycle = FocusCycle()
     private var retryMissing = true
     private val runCheck = Runnable(::check)
@@ -559,14 +560,23 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         watch(FOLLOW)
     }
 
-    /** The keyboard moves the box without telling this service, so follow the focused box. */
+    /** The keyboard moves the box without telling this service, so follow the focused box. A scroll
+     * often takes the focus and the keyboard away, and then the same box comes down on its own. */
     private fun refreshBox(key: WindowKey) {
-        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: lastBox?.takeIf { messageBox != null } ?: return
+        if (node === lastBox) lastBox = null
+        var keep = false
         try {
-            if (!key.owns(node) || !node.refresh()) return
-            if (node.inputCandidate()) aim(key, node.field()) else if (node.acceptsText()) messageBox = null
+            if (!key.owns(node) || !node.refresh() || !node.isFocused && !node.isVisibleToUser) return
+            if (node.inputCandidate()) {
+                aim(key, node.field())
+                keep = messageBox != null
+            } else if (node.acceptsText()) messageBox = null
         } finally {
-            node.release()
+            if (keep) {
+                lastBox?.release()
+                lastBox = node
+            } else node.release()
         }
     }
 
@@ -1110,6 +1120,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         worker.post {
             guarded {
                 cycle.moved(current?.takeIf { it.app == key.app } ?: key, time, raisesKeyboard = !attached)
+                if (gate.state == KeyboardGate.State.HELD && now() >= followUntil) follow()
                 schedule()
             }
         }
@@ -1390,6 +1401,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 pendingVerification = null
                 memory.clear()
                 messageBox = null
+                lastBox?.release()
+                lastBox = null
                 releaseKeyboard()
                 cycle.reset()
             }
