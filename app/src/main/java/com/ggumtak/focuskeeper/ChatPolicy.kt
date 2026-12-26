@@ -93,6 +93,8 @@ internal data class SendTarget(
 
 internal data class SendAttempt(
     val field: Field, val target: SendTarget, val clickAccepted: Boolean, val tapped: Boolean = false,
+    /** Only tells an untouched draft from a later one. Never the text itself. */
+    val draft: Int = 0,
 ) {
     val canTap get() = !clickAccepted && !tapped && target.method != SendMatch.IME
 
@@ -139,9 +141,35 @@ internal object SendPolicy {
             f.editable && f.enabled && f.visible && f.bounds.valid
         }
         if (focused != null) return focused.takeIf { it in usable }
-        remembered ?: return null
-        return usable.singleOrNull { fields[it].matches(remembered) }
-            ?: remembered.viewId?.let { id -> usable.singleOrNull { fields[it].viewId == id } }
+        return find(fields, usable, remembered ?: return null)
+    }
+
+    /** Without the focus the keyboard leaves, and until the page is laid out again the box has no place. */
+    fun settling(fields: List<Field>, focused: Int?, remembered: Field?): Int? {
+        if (focused != null || remembered == null || input(fields, null, remembered) != null) return null
+        return fields.indices.singleOrNull { i ->
+            val f = fields[i]
+            f.editable && f.enabled && (!f.visible || !f.bounds.valid) && f.resembles(remembered)
+        }
+    }
+
+    /** The box a message was sent from, which may be disabled during the answer. */
+    fun sentBox(fields: List<Field>, sent: Field): Int? =
+        find(fields, fields.indices.filter { fields[it].run { editable && visible && bounds.valid } }, sent)
+
+    // Losing the focus also takes away the keyboard, or its thin bar, and then the box comes down.
+    private fun find(fields: List<Field>, usable: List<Int>, box: Field): Int? =
+        usable.singleOrNull { fields[it].matches(box) }
+            ?: box.viewId?.let { id -> usable.singleOrNull { fields[it].viewId == id } }
+            ?: usable.singleOrNull { fields[it].resembles(box) }
+
+    /** Letters typed just before the press may still arrive, and the last syllable may still change.
+     * Anything else is another draft. */
+    fun sameDraft(seen: CharSequence?, now: CharSequence?): Boolean {
+        val before = seen?.toString().orEmpty()
+        val after = now?.toString().orEmpty()
+        return before == after || before.isNotEmpty() && after.startsWith(before.dropLast(1)) &&
+            after.length - before.length in -1..2
     }
 
     private val labels = setOf(

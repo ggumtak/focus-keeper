@@ -46,8 +46,9 @@ internal class ShortcutHistory {
         val entry = history.getOrNull(index) ?: ticket
         val updated = entry.copy(outcome = reason, search = search ?: entry.search)
         if (index >= 0) history[index] = updated
+        // The last word counts, as a later look may still find the message sent.
+        failures.removeAll { it.id == ticket.id }
         if (failedSend) {
-            failures.removeAll { it.id == ticket.id }
             failures.addFirst(updated)
             if (failures.size > 4) failures.removeLast()
         }
