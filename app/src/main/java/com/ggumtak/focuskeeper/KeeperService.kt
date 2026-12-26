@@ -685,7 +685,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
      * windows comes from the same place, so act once the layer is gone from it. */
     private fun whenClear(end: Long = now() + LAYER_WAIT, act: () -> Unit) {
         val clear = now() >= end || try {
-            freshWindows()
+            readAfresh()
             windows.orEmpty().none { it.title?.toString() == TOUCH_LAYER }
         } catch (_: Exception) {
             true
@@ -694,7 +694,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     }
 
     /** Android tells of a change in the window list only 80 ms later, and not while a key waits. */
-    private fun freshWindows() {
+    private fun readAfresh() {
         if (Build.VERSION.SDK_INT >= 33) clearCache()
     }
 
@@ -808,7 +808,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     }
 
     private fun letKeysGo(pass: Passing, end: Long = now() + RESTART_WAIT) {
-        freshWindows()
+        readAfresh()
         if (now() >= end || showing()) pass.over()
         else worker.postDelayed({ guarded { letKeysGo(pass, end) } }, 20L)
     }
@@ -1135,15 +1135,23 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (!root.refresh()) return waitForInput("화면 갱신 중")
             if (scan.checkFocus()) return foundFocus(key, scan.remembered)
             if (gate.rising(now())) return waitForInput("입력란 터치 후 대기 중")
+            var read = false
             if (gate.state == KeyboardGate.State.OPEN) {
                 // A web page may report no focus for a moment while the keyboard resizes it.
                 if (lostAt == 0L) lostAt = now()
                 if (now() - lostAt < 300) return cycle.event(key, Change.CONTENT, now())
+                read = true
+                readAfresh()
+                scan.run()
+                if (ticket != revision.get()) return cycle.pause()
+                if (scan.textFocused) return foundFocus(key, scan.remembered)
+                // A long page is read again piece by piece, and the box may be missing for longer than that.
+                if (scan.fields.none { !it.search } && now() - lostAt < 2_000) return cycle.event(key, Change.CONTENT, now())
                 // Focus left the box, so what follows is this app's doing, not the user's finger.
                 if (!typing()) lowerKeyboard()
             }
             if (!Diagnostics.attempts.available(SystemClock.elapsedRealtime())) return waitForInput("분당 시도 제한")
-            scan.run()
+            if (!read) scan.run()
             if (ticket != revision.get()) return cycle.pause()
             if (scan.textFocused) return foundFocus(key, scan.remembered)
             if (asked != shortcutRevision.get()) return cycle.event(key, Change.CONTENT, now())

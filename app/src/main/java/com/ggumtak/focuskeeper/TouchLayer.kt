@@ -58,7 +58,7 @@ internal class KeyboardGate {
     val leaving get() = state == State.OPEN && goneAt != 0L
 
     companion object {
-        const val RISE = 2_000L
+        const val RISE = 4_000L // A slow phone on a long page has needed more than 3 s.
         const val GONE = 400L
     }
 }

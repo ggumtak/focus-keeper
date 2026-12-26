@@ -326,6 +326,23 @@ class KeeperServiceTest {
         assertEquals(0, send(null).first)
     }
 
+    @Test fun theKeyboardStaysUpWhileAPageLeavesTheBoxOut() {
+        fun lost(ago: Long): KeyboardGate.State {
+            gate.open(SystemClock.uptimeMillis())
+            gate.closed(SystemClock.uptimeMillis(), showing = true)
+            set("lostAt", SystemClock.uptimeMillis() - ago)
+            call("inspect", key, get<AtomicLong>("revision").get())
+            return gate.state
+        }
+        show(keyboard = 300)
+        assertEquals(KeyboardGate.State.OPEN, lost(1_000))
+        assertEquals(KeyboardGate.State.HELD, lost(2_000))
+        // The box is there and really lost the focus.
+        show(box(), keyboard = 300)
+        assertEquals(KeyboardGate.State.OPEN, lost(200))
+        assertEquals(KeyboardGate.State.HELD, lost(300))
+    }
+
     private fun gestureOver() {
         val last = shadowOf(service).gesturesDispatched.last()
         last.callback().onCompleted(last.description())
