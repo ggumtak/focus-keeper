@@ -893,13 +893,40 @@ class KeeperServiceTest {
         set("messageBox", key to Field(null, 20, 700, 380, 760))
         call("placeLayer", key)
         assertTrue(layer.placed)
-        call("touched", BoxTouch(200f, 730f, 200f, 500f, 300, true))
-        later(299)
+        call("touched", BoxTouch(200f, 730f, 200f, 500f, 900, true))
+        later(59)
         assertFalse(layer.placed)
+        // The app has its first part by now, so the rest goes there too. The next touch must not.
+        later(1)
+        assertTrue(layer.placed)
         gestureOver()
         later(1)
         assertTrue(layer.placed)
         assertEquals(KeyboardGate.State.HELD, gate.state)
+        // A tap is over sooner, and nothing may cover it.
+        call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
+        later(99)
+        assertFalse(layer.placed)
+    }
+
+    @Test fun aKeyboardThatWasNotToldYetGoesAgainWithEveryKeyboardApp() {
+        val gboard = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME"
+        for (ime in listOf(gboard, "com.other/.Keyboard")) for (wait in listOf(3_000L, 13_000L)) {
+            show(box())
+            Settings.Secure.putString(service.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD, ime)
+            set("typedAt", 0L)
+            assertEquals(true, call("raiseKeyboard"))
+            call("lowerKeyboard") // It is hidden by now.
+            later(wait)
+            // Whoever opens it much later in another keyboard app wants it.
+            assertEquals("$ime $wait", ime == gboard || wait < 12_000, get<Boolean>("mayReturn"))
+            show(box(), keyboard = 900)
+            set("typedAt", 0L)
+            call("settleReturn")
+            assertFalse(get<Boolean>("mayReturn")) // Only once.
+            assertEquals(SHOW_MODE_AUTO, mode)
+            assertEquals(KeyboardGate.State.HELD, gate.state)
+        }
     }
 
     private fun down(code: Int, meta: Int = 0, repeat: Int = 0) =

@@ -49,6 +49,8 @@ private const val KEY_WAIT = 300L
 internal const val RAISED = "raised"
 private const val FOLLOW = 200L
 private const val POINTER_REST = 3_000L
+private const val NEWS_WAIT = 12_000L
+private const val BEGUN = 60L // By then the app has the first part of a repeated touch.
 
 /** Older versions cannot raise the keyboard beside a physical one. */
 internal val touchKeyboardSupported = Build.VERSION.SDK_INT >= 29
@@ -616,11 +618,13 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (gate.state != KeyboardGate.State.OPEN) return
         gate.hold()
         sent = false
-        mayReturn = !showing() && usesGboard()
+        mayReturn = !showing()
         if (softKeyboardController.showMode == SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         updatePrefs.edit().remove(RAISED).apply()
-        if (mayReturn) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
+        worker.removeCallbacks(settled)
+        if (mayReturn && usesGboard()) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
+        else worker.postDelayed(settled, NEWS_WAIT)
         follow()
         worker.postDelayed(::wakeForeground, 700L) // The page changes size, which may drop the focus.
     }
@@ -668,8 +672,11 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (tries > 1) worker.postDelayed({ protect("화면 키보드") { returnNow(tries - 1, came) } }, 200L)
     }
 
-    /** Repeating the change while Gboard is fully open makes it stay down. Only once, as the user
-     * may also open it from its own bar. */
+    private val settled = Runnable { mayReturn = false }
+
+    /** Android tells a keyboard app of the change at once only while it is on screen, and up to 10 s
+     * later while it is hidden. Until then it comes up fully with the focus, and Gboard also later.
+     * Repeating the change while it is up makes it go. Only once, as the user may also open it. */
     private fun settleReturn() {
         if (!mayReturn || gate.state != KeyboardGate.State.HELD || typing() || !showing()) return
         mayReturn = false
@@ -838,6 +845,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (!dispatchGesture(gesture, callback, worker)) done()
             // A key that waits holds up the callback too.
             else worker.postDelayed({ if (pass.typed) done() }, time + 40L)
+            // A swipe is repeated as slowly as it was made, and the next touch may come before it ends.
+            // Android sends the rest of a touch where it began, so the layer need not stay away for it.
+            if (touch.moved) worker.postDelayed(::watchAgain, BEGUN)
         }
     }
 
@@ -877,16 +887,16 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private fun nudge(key: WindowKey, touch: BoxTouch, from: BoxBounds?, keys: Long, step: Int = 0, tapped: Boolean = false) {
         if (!gate.rising(now()) || showing() || !available(key)) return
         var done = tapped
-        if (step > 0 && keyboardHeight() > 0) {
-            // Gboard settled on its thin bar before it was allowed more. Repeating the change
-            // while it is visible makes it look again.
-            if (step != 2 && !typing()) {
-                softKeyboardController.setShowMode(SHOW_MODE_AUTO)
-                softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
-            }
-        } else if (!done && !typing() && keys == inputRevision.get()) {
-            done = ask(key, touch, from, tap = step > 0)
+        val hidden = keyboardHeight() == 0
+        // Gboard settled on its thin bar before it was allowed more, or the app asked for the
+        // keyboard before that was known to it. Repeating the change makes it look again.
+        if (step > 0 && step != 2 && (done || !hidden) && !typing()) {
+            softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+            softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
         }
+        // The page may also have dropped the focus as the thin bar resized it.
+        if (hidden && !typing() && keys == inputRevision.get())
+            done = ask(key, touch, from, tap = step > 0 && !done) || done
         if (step < 3) worker.postDelayed({ guarded { nudge(key, touch, from, keys, step + 1, done) } }, 450L)
     }
 
@@ -1291,6 +1301,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 if (asked != shortcutRevision.get()) return cycle.event(key, Change.CONTENT, now())
                 if (!Diagnostics.attempts.reserve(SystemClock.elapsedRealtime())) return waitForInput("분당 시도 제한")
                 pendingVerification = key to action
+                if (mayReturn) follow()
                 if (memory[key]?.let { it.node != field.node && !it.matches(field) } == true) focusMoved = now()
                 when (action) {
                     Action.FOCUS -> node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
