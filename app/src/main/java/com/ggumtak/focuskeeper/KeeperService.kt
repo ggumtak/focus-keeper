@@ -49,7 +49,7 @@ private const val KEY_WAIT = 300L
 internal const val RAISED = "raised"
 private const val FOLLOW = 200L
 private const val POINTER_REST = 3_000L
-/** Android tells hidden apps of a changed setting only after 10 s. */
+/** Since version 11 Android tells hidden apps of a changed setting only after 10 s. */
 private const val NEWS_WAIT = 12_000L
 private const val BEGUN = 60L // By then the app has the first part of a repeated touch.
 
@@ -570,7 +570,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             return if (lastBox == null) focused.release() else Unit
         }
         focused?.release() // A web page has the focus itself once its box lost it.
-        val box = lastBox?.takeIf { messageBox != null && key.owns(it) } ?: return
+        val box = lastBox?.takeIf { it.hashCode() == messageBox?.second?.node && key.owns(it) } ?: return
         if (box.refresh() && box.isVisibleToUser && box.inputCandidate()) aim(key, box.field())
     }
 
@@ -624,11 +624,11 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (gate.state != KeyboardGate.State.OPEN) return
         gate.hold()
         sent = false
-        mayReturn = !showing()
+        mayReturn = !showing() && (Build.VERSION.SDK_INT >= 30 || usesGboard())
         if (softKeyboardController.showMode == SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         updatePrefs.edit().remove(RAISED).apply()
-        untold = mayReturn
+        untold = mayReturn && Build.VERSION.SDK_INT >= 30
         worker.removeCallbacks(settled)
         worker.postDelayed(settled, NEWS_WAIT)
         if (mayReturn && usesGboard()) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
@@ -690,6 +690,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
      * again, and Gboard also later. Repeating the change once it is asked to come up stops that. */
     private fun tellAgain() = protect("화면 키보드") {
         if (mayReturn && gate.state == KeyboardGate.State.HELD && !typing()) {
+            if (keyboardHeight() > 0) untold = false // It hears of this one at once.
             softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         }
@@ -1328,7 +1329,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     Action.TAP -> tap(field.left + field.width / 2f, field.bounds.centerY.toFloat())
                 }
                 if (untold) {
-                    worker.postDelayed(::tellAgain, 50L) // The page has asked for the keyboard by then.
+                    // The page has asked for the keyboard by then. A tap takes 120 ms itself.
+                    worker.postDelayed(::tellAgain, if (action == Action.TAP) 170L else 50L)
                     follow()
                 }
                 // Check both the node and the actual input focus. The next pass also
@@ -1383,6 +1385,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 messageBox = null
                 lastBox?.release()
                 lastBox = null
+                if (untold) worker.postDelayed(settled, NEWS_WAIT)
                 releaseKeyboard()
                 cycle.reset()
             }
