@@ -468,6 +468,11 @@ class KeeperServiceTest {
         view.dispatchGenericMotionEvent(event(MotionEvent.ACTION_HOVER_ENTER, MotionEvent.TOOL_TYPE_MOUSE, mouse))
         assertEquals(50 to 10, hole())
         assertEquals(1, pointer)
+        // A click in the hole leaves it, a finger elsewhere closes it.
+        view.dispatchTouchEvent(event(MotionEvent.ACTION_OUTSIDE, MotionEvent.TOOL_TYPE_MOUSE, mouse))
+        assertEquals(50 to 10, hole())
+        view.dispatchTouchEvent(event(MotionEvent.ACTION_OUTSIDE, MotionEvent.TOOL_TYPE_FINGER, InputDevice.SOURCE_TOUCHSCREEN))
+        assertNull(hole())
         assertTrue(own.placed)
     }
 }

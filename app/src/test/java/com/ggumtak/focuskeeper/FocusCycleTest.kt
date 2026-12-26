@@ -202,6 +202,7 @@ class FocusCycleTest {
         assertTrue(gate.leaving)
         assertTrue(gate.closed(61_000, showing = false))
         gate.open(70_000)
+        assertTrue(gate.rising(73_900))
         assertFalse(gate.closed(73_900, showing = false))
         assertFalse(gate.closed(74_000, showing = false))
         assertTrue(gate.closed(74_400, showing = false))

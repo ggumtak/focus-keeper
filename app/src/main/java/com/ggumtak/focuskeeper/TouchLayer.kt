@@ -87,7 +87,7 @@ internal class TouchLayer(
             box.width, box.height, box.left, box.top,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -138,6 +138,9 @@ internal class TouchLayer(
         view?.rootSurfaceControl?.setTouchableRegion(region)
     }
 
+    private fun byFinger(event: MotionEvent) = event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER &&
+        event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+
     @SuppressLint("ClickableViewAccessibility") // Not a control: accessibility tools reach the box itself.
     private fun create() = View(service).apply {
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -173,8 +176,7 @@ internal class TouchLayer(
                     y = event.rawY
                     single = true
                     // A touchpad also reports a finger, but as a mouse.
-                    finger = event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER &&
-                        event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+                    finger = byFinger(event)
                     if (finger) mouse = null
                     val near = mouseAt(event)
                     // Repeating this as a touch would do something else.
@@ -183,6 +185,11 @@ internal class TouchLayer(
                         if (!near) pointer()
                     }
                     moved = false
+                }
+                // The mouse may have left through its hole, which this window cannot see. A finger closes the hole.
+                MotionEvent.ACTION_OUTSIDE -> if (mouse != null && byFinger(event)) {
+                    mouse = null
+                    makeHole()
                 }
                 MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> single = false
                 MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
