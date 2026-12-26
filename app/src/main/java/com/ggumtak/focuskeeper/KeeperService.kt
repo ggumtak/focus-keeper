@@ -79,8 +79,6 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val inputRevision = AtomicLong()
     private val shortcutRevision = AtomicLong()
     private var pendingSend: ShortcutHistory.Entry? = null
-    @Volatile private var passing: Passing? = null
-    private val keysDown = mutableMapOf<Pair<Int, Int>, Long>() // Only the main thread touches this.
     private var options = ShortcutSettings()
     private val session = AtomicLong()
     private val screen = object : BroadcastReceiver() {
@@ -108,6 +106,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             gate.await(minOf(end, until) - now(), TimeUnit.MILLISECONDS)
         }
     }
+
+    @Volatile private var passing: Passing? = null
+    private val keysDown = mutableMapOf<Pair<Int, Int>, Long>() // Only the main thread touches this.
 
     // Only the worker touches these. No event or node survives a scan.
     private var current: WindowKey? = null
