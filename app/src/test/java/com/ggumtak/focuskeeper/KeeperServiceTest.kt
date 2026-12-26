@@ -388,6 +388,7 @@ class KeeperServiceTest {
         // The callback waits for the same thread as the key.
         later(100)
         assertTrue(waited(down(KeyEvent.KEYCODE_B)) < 200)
+        later(1_000)
         assertEquals(SHOW_MODE_AUTO, mode) // Raising it now would lose letters.
         assertEquals(KeyboardGate.State.HELD, gate.state)
     }
@@ -396,12 +397,29 @@ class KeeperServiceTest {
         show(box())
         call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
         gestureOver()
+        later(99)
+        assertEquals(SHOW_MODE_AUTO, mode)
+        later(1)
         assertEquals(SHOW_MODE_IGNORE_HARD_KEYBOARD, mode)
         assertTrue(waited(down(KeyEvent.KEYCODE_A)) >= 290)
         waited(up(KeyEvent.KEYCODE_A))
         show(box(), keyboard = 300)
         later(30)
         assertTrue(waited(down(KeyEvent.KEYCODE_B)) < 200)
+    }
+
+    @Test fun aLetterRightAfterTheTouchKeepsTheKeyboardDown() {
+        show(box())
+        call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
+        gestureOver()
+        assertTrue(waited(down(KeyEvent.KEYCODE_A)) < 200)
+        later(1_000)
+        assertEquals(SHOW_MODE_AUTO, mode)
+        // The next touch raises it as usual.
+        call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false))
+        gestureOver()
+        later(100)
+        assertEquals(SHOW_MODE_IGNORE_HARD_KEYBOARD, mode)
     }
 
     @Test fun aSwipeOrAStaleTouchHoldsNoKeyBack() {

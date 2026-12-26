@@ -40,6 +40,8 @@ private const val LAYER_WAIT = 400L
 /** The longest time keys may wait for one touch, and for the keyboard app to start again after it. */
 private const val PASS_LIMIT = 1_000L
 private const val RESTART_WAIT = 500L
+/** Time after the touch for a first letter to show that the on-screen keyboard is not wanted. */
+private const val QUIET = 100L
 /** Android lets a key go by itself after 500 ms, but repeats one that is 400 ms old. */
 private const val KEY_WAIT = 300L
 internal const val RAISED = "raised"
@@ -95,14 +97,14 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     /** A finger touch on its way to the app. */
     private inner class Passing {
         private val until = now() + PASS_LIMIT
-        private val gate = CountDownLatch(1)
+        @Volatile private var gate = CountDownLatch(1)
         @Volatile var typed = false
             private set
 
+        fun hold() { gate = CountDownLatch(1) }
         fun over() = gate.countDown()
         fun await(end: Long) {
-            if (gate.count == 0L) return
-            typed = true
+            typed = true // First, so that the keyboard is not raised between the two.
             gate.await(minOf(end, until) - now(), TimeUnit.MILLISECONDS)
         }
     }
@@ -764,28 +766,32 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, time)).build()
         Diagnostics.touched(onBox)
-        fun raise(): Boolean {
-            if (!onBox || key == null || stamp != revision.get() || gate.state != KeyboardGate.State.HELD) return false
-            cycle.typing()
-            // Already writing on the physical keyboard, which would lose letters now.
-            if (pass.typed) return false
-            val raised = raiseKeyboard()
-            Diagnostics.raised(raised)
-            if (raised && !touch.long) worker.postDelayed({ guarded { nudge(key, touch, from, keys) } }, 250L)
-            return raised
-        }
         var passed = false
         var away = 0L
-        fun done() = guarded {
-            if (passed) return@guarded
+        // Watch again at once, unless something else needs the way clear.
+        fun watchAgain() {
+            if (!touch.finger || layerRest != away) return
+            layerRest = now()
+            worker.removeCallbacks(restoreLayer)
+            worker.post(restoreLayer)
+        }
+        fun raise() = guarded {
+            pass.hold()
+            // Whoever already writes on the physical keyboard would only lose letters to the change.
+            val raised = onBox && !pass.typed && key != null && stamp == revision.get() &&
+                gate.state == KeyboardGate.State.HELD && raiseKeyboard().also(Diagnostics::raised)
+            if (raised && !touch.long) worker.postDelayed({ guarded { nudge(key!!, touch, from, keys) } }, 250L)
+            if (raised) return@guarded letKeysGo(pass)
+            pass.over()
+            watchAgain()
+        }
+        fun done() {
+            if (passed) return
             passed = true
-            // Watch again at once, unless something else needs the way clear.
-            if (touch.finger && layerRest == away) {
-                layerRest = now()
-                worker.removeCallbacks(restoreLayer)
-                worker.post(restoreLayer)
-            }
-            if (raise()) letKeysGo(pass) else pass.over()
+            pass.over()
+            if (!onBox) return watchAgain()
+            cycle.typing()
+            worker.postDelayed(::raise, QUIET)
         }
         val callback = object : GestureResultCallback() {
             override fun onCompleted(description: GestureDescription?) = done()
