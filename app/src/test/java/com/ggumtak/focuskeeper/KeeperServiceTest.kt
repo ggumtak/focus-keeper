@@ -973,7 +973,9 @@ class KeeperServiceTest {
             assertTrue(layer.placed)
             val left = Array(rows) { node(Rect(0, 100, 411, 120), "android.widget.TextView") }
             if (rows > 1_000) show(field, *left) else show(*left)
-            NodeShadow.onRefresh = { if (it.isEditable) { it.isFocused = false; it.isVisibleToUser = !hidden } }
+            NodeShadow.onRefresh = {
+                if (it.isEditable) { it.isFocused = false; it.isVisibleToUser = !hidden; it.setBoundsInScreen(Rect(20, 500, 380, 560)) }
+            }
             set("typedAt", -60_000L)
             get<FocusCycle>("cycle").apply {
                 reset(key)
@@ -983,7 +985,7 @@ class KeeperServiceTest {
             call("inspect", key, get<AtomicLong>("revision").get())
             NodeShadow.onRefresh = {}
             assertEquals("$rows $hidden", stays, layer.placed)
-            assertEquals("$rows $hidden", stays, get<Any?>("messageBox") != null)
+            assertEquals("$rows $hidden", if (stays) 500 else null, get<Pair<WindowKey, Field>?>("messageBox")?.second?.top)
         }
     }
 

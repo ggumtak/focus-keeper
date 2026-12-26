@@ -1273,7 +1273,10 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             Diagnostics.scanned(scan.report(key.app, previous, choice))
             if (choice == null) {
                 // A long page is not read to its end, where the box is, and a touch may come right now.
-                if (scan.complete || !boxRemains(key)) {
+                if (!scan.complete && boxRemains(key)) {
+                    lastBox?.let { aim(key, it.field()) } // It may have moved.
+                    placeLayer(key)
+                } else {
                     messageBox = null
                     removeLayer()
                 }
