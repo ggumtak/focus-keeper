@@ -910,20 +910,31 @@ class KeeperServiceTest {
     }
 
     @Test fun theLayerFollowsABoxThatLostTheFocusToAScroll() {
-        val field = node(Rect(20, 640, 380, 700), "android.widget.EditText", edit = true, focus = true)
-        show(field, keyboard = 60)
-        FocusShadow.focused = root.getChild(0)
-        call("refreshBox", key)
-        assertEquals(640, get<Pair<WindowKey, Field>>("messageBox").second.top)
-        // The scroll takes the focus, the bar closes and the box comes down.
-        FocusShadow.focused = null
-        NodeShadow.onRefresh = { it.setBoundsInScreen(boxRect); it.isFocused = false }
-        call("refreshBox", key)
-        call("placeLayer", key)
-        NodeShadow.onRefresh = {}
-        assertEquals(boxRect.top, get<Pair<WindowKey, Field>>("messageBox").second.top)
-        assertTrue(layer.placed)
-        assertEquals(KeyboardGate.State.HELD, gate.state)
+        for (page in listOf(false, true)) {
+            val field = node(Rect(20, 640, 380, 700), "android.widget.EditText", edit = true, focus = true)
+            show(field, node(Rect(0, 0, 400, 600), "android.webkit.WebView"), keyboard = 60)
+            FocusShadow.focused = root.getChild(0)
+            call("refreshBox", key)
+            assertEquals(640, get<Pair<WindowKey, Field>>("messageBox").second.top)
+            // The scroll takes the focus, the bar closes and the box comes down.
+            FocusShadow.focused = if (page) root.getChild(1) else null
+            NodeShadow.onRefresh = {
+                if (it.className.contains("EditText")) {
+                    it.setBoundsInScreen(boxRect)
+                    it.isFocused = false
+                }
+            }
+            call("refreshBox", key)
+            call("placeLayer", key)
+            NodeShadow.onRefresh = {}
+            assertEquals(boxRect.top, get<Pair<WindowKey, Field>>("messageBox").second.top)
+            assertTrue(layer.placed)
+            assertEquals(KeyboardGate.State.HELD, gate.state)
+            // Once the box is gone, its old node counts no more.
+            set("messageBox", null)
+            call("refreshBox", key)
+            assertNull(get<Any?>("messageBox"))
+        }
     }
 
     /** After a scroll the page still tells the place the box had before the thin bar opened. */

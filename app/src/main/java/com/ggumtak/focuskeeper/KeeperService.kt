@@ -563,21 +563,16 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     /** The keyboard moves the box without telling this service, so follow the focused box. A scroll
      * often takes the focus and the keyboard away, and then the same box comes down on its own. */
     private fun refreshBox(key: WindowKey) {
-        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: lastBox?.takeIf { messageBox != null } ?: return
-        if (node === lastBox) lastBox = null
-        var keep = false
-        try {
-            if (!key.owns(node) || !node.refresh() || !node.isFocused && !node.isVisibleToUser) return
-            if (node.inputCandidate()) {
-                aim(key, node.field())
-                keep = messageBox != null
-            } else if (node.acceptsText()) messageBox = null
-        } finally {
-            if (keep) {
-                lastBox?.release()
-                lastBox = node
-            } else node.release()
+        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && key.owns(focused) && focused.refresh() && focused.acceptsText()) {
+            if (focused.inputCandidate()) aim(key, focused.field()) else messageBox = null
+            lastBox?.release()
+            lastBox = focused.takeIf { messageBox != null }
+            return if (lastBox == null) focused.release() else Unit
         }
+        focused?.release() // A web page has the focus itself once its box lost it.
+        val box = lastBox?.takeIf { messageBox != null && key.owns(it) } ?: return
+        if (box.refresh() && box.isVisibleToUser && box.inputCandidate()) aim(key, box.field())
     }
 
     /**
