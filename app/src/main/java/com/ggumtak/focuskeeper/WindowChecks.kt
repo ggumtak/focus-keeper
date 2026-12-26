@@ -58,7 +58,7 @@ internal fun AccessibilityNodeInfo.field(): Field {
         className?.toString(), editable && strongInput(), isPassword,
         editable && FocusPolicy.searchBox(viewIdResourceName, className, hintText),
         packageName?.toString(),
-    )
+    ).also { it.node = hashCode() } // Made from the view and window numbers only.
 }
 
 internal fun WindowKey.owns(node: AccessibilityNodeInfo) = owns(node.packageName?.toString(), node.windowId)
