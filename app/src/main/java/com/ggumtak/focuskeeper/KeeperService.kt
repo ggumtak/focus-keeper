@@ -90,7 +90,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var current: WindowKey? = null
     private var scheduledRevision = 0L
     private var pendingVerification: Pair<WindowKey, Action>? = null
-    private var pendingSince = 0L
+    private var focusMoved = -1_000L // When this app last gave the focus to another box than the one used before.
     private val memory = linkedMapOf<WindowKey, Field>()
     // A restarted app gets a new window ID. Never holds search or password boxes.
     private val appMemory = mutableMapOf<String, Field>()
@@ -109,10 +109,16 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var messageBox: Pair<WindowKey, Field>? = null
     private val cycle = FocusCycle()
     private var retryMissing = true
-    private val runCheck = Runnable {
+    private val runCheck = Runnable(::check)
+    private fun check() {
         guarded {
             val key = current ?: return@guarded
             if (scheduledRevision != revision.get()) return@guarded
+            // A check that is overdue would run ahead of a waiting shortcut, over and over.
+            if (shortcutsRun != shortcutRevision.get()) {
+                worker.post(runCheck)
+                return@guarded
+            }
             if (cycle.ready(now())) inspect(key, scheduledRevision)
             schedule()
         }
@@ -711,6 +717,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 Errors.record("touch", error)
                 false
             }
+        if (onBox) focusMoved = -1_000L
         val from = messageBox?.second?.bounds
         val time = touch.duration.coerceIn(40L, 3_000L)
         val path = Path().apply {
@@ -812,14 +819,16 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private data class Command(
         val key: WindowKey, val shortcut: Shortcut, val ticket: ShortcutHistory.Entry?, val stamp: Long,
         val inputStamp: Long, val configurationStamp: Long, val deadline: Long, val sendStamp: Long, val number: Long,
+        val time: Long,
     )
 
     private fun queueShortcut(key: WindowKey, shortcut: Shortcut, ticket: ShortcutHistory.Entry?) {
         if (shortcut == Shortcut.SEND) typedAt = 0L // Ctrl+Enter ends the word.
         val number = shortcutRevision.incrementAndGet()
+        val time = now()
         val command = Command(key, shortcut, ticket, session.get(), inputRevision.get(), revision.get(),
-            now() + if (shortcut == Shortcut.SEND) 2_000L else 550L,
-            if (shortcut == Shortcut.SEND) sendRevision.incrementAndGet() else 0L, number)
+            time + if (shortcut == Shortcut.SEND) 2_000L else 550L,
+            if (shortcut == Shortcut.SEND) sendRevision.incrementAndGet() else 0L, number, time)
         worker.post { protect("단축키") { execute(command) } }
     }
 
@@ -844,7 +853,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (sending && pendingSend != null && ticket != pendingSend) return report("이전 전송 확인 중", failed = false)
         if (prior != null) pendingSend = null
         try {
-            if (!valid() || !available(key)) return stopped("창·입력 변경 또는 시간 초과")
+            // Right after this app moved the focus, the press was still meant for the box before.
+            val misled = sending && prior == null && command.time < focusMoved + 1_000
+            if (misled || !valid() || !available(key)) return stopped("창·입력 변경 또는 시간 초과")
             val front = resolveWindow(packages, key, onBlocked = Diagnostics::blocked)
                 ?: return stopped("대상 창 확인 실패")
             val root = front.root
@@ -859,12 +870,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 guardKeyboard()
                 if (!actions.scan(sending, if (pressed) prior?.field else memory[key], pressed) || !valid() || !available(key))
                     return stopped("화면 탐색 중 변경")
-                val focused = actions.focusedField()
-                // This app has just moved the focus to another box, and the press was meant for the one before.
-                if (sending && prior == null && focused != null && pendingVerification?.first == key &&
-                    now() - pendingSince < 1_000 && memory[key].let { it != null && it.node != focused.node }
-                ) return stopped("창·입력 변경 또는 시간 초과")
-                focused?.let { remember(key, it) }
+                actions.focusedField()?.let { remember(key, it) }
                 if (sending) {
                     val result = if (prior != null && pressed) actions.outcome(prior)
                         else actions.send(memory[key], prior) { session.get() == command.stamp }
@@ -1153,18 +1159,15 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 }
                 if (ticket != revision.get() || !available(key)) return stop("창 또는 설정 변경")
                 if (asked != shortcutRevision.get()) return cycle.event(key, Change.CONTENT, now())
-                val used = memory[key]?.node
                 if (!Diagnostics.attempts.reserve(SystemClock.elapsedRealtime())) return waitForInput("분당 시도 제한")
                 pendingVerification = key to action
-                pendingSince = now()
+                if (memory[key]?.let { it.node != field.node && !it.matches(field) } == true) focusMoved = now()
                 when (action) {
                     Action.FOCUS -> node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                     Action.CLICK -> node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     Action.PARENT -> parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     Action.TAP -> tap(field.left + field.width / 2f, field.bounds.centerY.toFloat())
                 }
-                // A send pressed during this was meant for the box used before, not for the one focused now.
-                if (asked != shortcutRevision.get() && used != null && used != node.hashCode()) inputRevision.incrementAndGet()
                 // Check both the node and the actual input focus. The next pass also
                 // verifies asynchronous transitions before advancing the ladder.
                 if (node.refresh() && node.isFocused && node.inputCandidate()) {
