@@ -53,6 +53,8 @@ class ShortcutHistoryTest {
         }
         history.update(ticket, "실패", "주변 버튼 없음", failedSend = true)
         assertEquals("주변 버튼 없음", history.failedSends().single().search)
+        history.update(ticket, "확인")
+        assertTrue(history.failedSends().isEmpty())
     }
 
     @Test fun ignoresUnmodifiedAndUnrelatedKeys() {

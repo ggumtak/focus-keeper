@@ -93,7 +93,11 @@ internal data class SendTarget(
 
 internal data class SendAttempt(
     val field: Field, val target: SendTarget, val clickAccepted: Boolean, val tapped: Boolean = false,
+    /** Only tells an untouched draft from a later one. Never the text itself. */
+    val draft: Int = 0,
 ) {
+    /** Something was pressed and may have been sent, so it is never pressed again. */
+    val pressed get() = clickAccepted || tapped
     val canTap get() = !clickAccepted && !tapped && target.method != SendMatch.IME
 
     fun revalidate(current: Field, buttons: List<SendButton>, complete: Boolean): SendChoice? {
@@ -139,9 +143,38 @@ internal object SendPolicy {
             f.editable && f.enabled && f.visible && f.bounds.valid
         }
         if (focused != null) return focused.takeIf { it in usable }
-        remembered ?: return null
-        return usable.singleOrNull { fields[it].matches(remembered) }
-            ?: remembered.viewId?.let { id -> usable.singleOrNull { fields[it].viewId == id } }
+        return find(fields, usable, remembered ?: return null)
+    }
+
+    /** Without the focus the keyboard leaves, and until the page is laid out again the box has no place. */
+    fun settling(fields: List<Field>, focused: Int?, remembered: Field?): Int? {
+        if (focused != null || remembered == null || input(fields, null, remembered) != null) return null
+        return fields.indices.singleOrNull { i ->
+            val f = fields[i]
+            f.editable && f.enabled && (!f.visible || !f.bounds.valid) && f.node == remembered.node && f.resembles(remembered)
+        }
+    }
+
+    /** The box a message was sent from, which may be disabled during the answer or made anew. */
+    fun sentBox(fields: List<Field>, sent: Field): Int? {
+        val shown = fields.indices.filter { fields[it].run { editable && visible && bounds.valid } }
+        return find(fields, shown, sent) ?: shown.singleOrNull { fields[it].resembles(sent) }
+    }
+
+    // Losing the focus also takes away the keyboard, or its thin bar, and then the box comes down.
+    // Another box may look the same or share the ID, and holds another draft.
+    private fun find(fields: List<Field>, usable: List<Int>, box: Field): Int? =
+        usable.singleOrNull { fields[it].matches(box) }
+            ?: usable.singleOrNull { fields[it].run { node == box.node && resembles(box) && bottom >= box.bottom } }
+            ?: box.viewId?.let { id -> usable.singleOrNull { fields[it].viewId == id } }?.takeIf { fields[it].node == box.node }
+
+    /** Letters typed just before the press may still arrive, and the last syllable may still change.
+     * Anything else is another draft. */
+    fun sameDraft(seen: CharSequence?, now: CharSequence?): Boolean {
+        val before = seen?.toString().orEmpty()
+        val after = now?.toString().orEmpty()
+        return before == after || before.isNotEmpty() && after.startsWith(before.dropLast(1)) &&
+            after.length - before.length in -1..2
     }
 
     private val labels = setOf(
@@ -169,6 +202,14 @@ internal object SendPolicy {
         if ("send" in name || "submit" in name) return SendMatch.ID
         if (spoken in labels || printed in labels) return SendMatch.LABEL
         return SendMatch.NONE
+    }
+
+    /** A web page may place a box of the chat behind the message box, so the nearest one counts. */
+    fun beside(button: BoxBounds, other: BoxBounds, input: BoxBounds): Boolean {
+        // While the page moves a box may have its new top and its old bottom.
+        val box = if (other.valid) other else other.copy(bottom = other.top + input.height)
+        return button.centerY in box.top until box.bottom &&
+            abs(box.centerY - button.centerY) < abs(input.centerY - button.centerY)
     }
 
     // Compose may place the action toolbar in a sibling subtree one row away.

@@ -79,6 +79,23 @@ class ChatPolicyTest {
         assertNull(SendPolicy.input(fields, null, field.copy(left = 150)))
         assertNull(SendPolicy.input(listOf(field, field), null, field))
         assertNull(SendPolicy.input(listOf(field.copy(enabled = false), other), 0, other))
+        // Without the focus the keyboard went away and the box came down. Another one may look the same.
+        val used = field.copy().apply { node = 7 }
+        fun down(node: Int, id: String? = null, enabled: Boolean = true) =
+            field.copy(viewId = id, top = 1700, bottom = 1780, enabled = enabled).also { it.node = node }
+        assertEquals(1, SendPolicy.input(listOf(down(8), down(7)), null, used))
+        assertNull(SendPolicy.input(listOf(down(8)), null, used))
+        assertNull(SendPolicy.input(listOf(down(7, enabled = false)), null, used))
+        assertNull(SendPolicy.input(listOf(down(8, "id")), null, used.copy(viewId = "id").apply { node = 7 }))
+        assertEquals(0, SendPolicy.sentBox(listOf(down(7, enabled = false)), used))
+        assertEquals(0, SendPolicy.sentBox(listOf(down(8)), used))
+    }
+
+    @Test fun onlyTheLastLettersOfADraftMayStillChange() {
+        for ((seen, now) in listOf("abc" to "abc", "ab" to "abcd", "안녀" to "안녕", "ㅇ" to "안녕", "abcd" to "abc", "" to "", null to ""))
+            assertTrue("$seen $now", SendPolicy.sameDraft(seen, now))
+        for ((seen, now) in listOf("abc" to "other", "a" to "other", "" to "other", null to "o", "abc" to "", "abcdef" to "ab"))
+            assertFalse("$seen $now", SendPolicy.sameDraft(seen, now))
     }
 
     private fun matches(id: String?, description: String?, label: String?) =

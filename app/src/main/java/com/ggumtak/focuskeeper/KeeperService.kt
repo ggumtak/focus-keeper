@@ -26,6 +26,8 @@ import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.core.content.ContextCompat
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 private const val EVENTS = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
@@ -35,9 +37,21 @@ private const val EVENTS = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
 internal const val GESTURE_WAIT = 60L
 /** The longest wait for Android to drop the touch layer, see whenClear. */
 private const val LAYER_WAIT = 400L
+/** The longest time keys may wait for one touch, and for the keyboard app to start again after it. */
+private const val PASS_LIMIT = 1_000L
+private const val RESTART_WAIT = 500L
+/** Time after the touch for a first letter to show that the on-screen keyboard is not wanted. */
+private const val QUIET = 100L
+/** Older Android cannot read the window list afresh, so a key that waits would hold up the touch too. */
+private val keysCanWait = Build.VERSION.SDK_INT >= 33
+/** Android lets a key go by itself after 500 ms, but repeats one that is 400 ms old. */
+private const val KEY_WAIT = 300L
 internal const val RAISED = "raised"
 private const val FOLLOW = 200L
 private const val POINTER_REST = 3_000L
+/** Since version 11 Android tells hidden apps of a changed setting only after 10 s. */
+private const val NEWS_WAIT = 12_000L
+private const val BEGUN = 60L // By then the app has the first part of a repeated touch.
 
 /** Older versions cannot raise the keyboard beside a physical one. */
 internal val touchKeyboardSupported = Build.VERSION.SDK_INT >= 29
@@ -69,7 +83,10 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val ctrlKeys = CtrlTracker()
     private val inputRevision = AtomicLong()
     private val shortcutRevision = AtomicLong()
+    private var shortcutsRun = 0L // The last shortcut the worker got to.
+    private val sendRevision = AtomicLong()
     private var pendingSend: ShortcutHistory.Entry? = null
+    private var pendingPressed = false
     private var options = ShortcutSettings()
     private val session = AtomicLong()
     private val screen = object : BroadcastReceiver() {
@@ -83,10 +100,29 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         }
     }
 
+    /** A finger touch on its way to the app. */
+    private inner class Passing {
+        private val until = now() + PASS_LIMIT
+        @Volatile private var gate = CountDownLatch(1)
+        @Volatile var typed = false
+            private set
+
+        fun hold() { gate = CountDownLatch(1) }
+        fun over() = gate.countDown()
+        fun await(end: Long) {
+            typed = true // First, so that the keyboard is not raised between the two.
+            gate.await(minOf(end, until) - now(), TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Volatile private var passing: Passing? = null
+    private val keysDown = mutableMapOf<Pair<Int, Int>, Long>() // Only the main thread touches this.
+
     // Only the worker touches these. No event or node survives a scan.
     private var current: WindowKey? = null
     private var scheduledRevision = 0L
     private var pendingVerification: Pair<WindowKey, Action>? = null
+    private var focusMoved = -1_000L // When this app last gave the focus to another box than the one used before.
     private val memory = linkedMapOf<WindowKey, Field>()
     // A restarted app gets a new window ID. Never holds search or password boxes.
     private val appMemory = mutableMapOf<String, Field>()
@@ -103,12 +139,19 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var seenWindows: List<WindowMark>? = null
     private var skipped = 0
     private var messageBox: Pair<WindowKey, Field>? = null
+    private var lastBox: AccessibilityNodeInfo? = null // The same box, to ask it where it is.
     private val cycle = FocusCycle()
     private var retryMissing = true
-    private val runCheck = Runnable {
+    private val runCheck = Runnable(::check)
+    private fun check() {
         guarded {
             val key = current ?: return@guarded
             if (scheduledRevision != revision.get()) return@guarded
+            // A check that is overdue would run ahead of a waiting shortcut, over and over.
+            if (shortcutsRun != shortcutRevision.get()) {
+                worker.post(runCheck)
+                return@guarded
+            }
             if (cycle.ready(now())) inspect(key, scheduledRevision)
             schedule()
         }
@@ -328,6 +371,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
         val down = event.action == KeyEvent.ACTION_DOWN
         val device = event.deviceId
+        waitForTouch(event, down)
         if (event.keyCode == KeyEvent.KEYCODE_CTRL_LEFT || event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT) {
             ctrlKeys.change(device, event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT, down && !event.isCanceled)
             return false
@@ -347,7 +391,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (down && event.repeatCount == 0) inputRevision.incrementAndGet()
         if (key == ShortcutKey.OTHER) {
             if (down && event.repeatCount == 0 && event.isPrintingKey) typed()
-            return false
+            return down && hidesAlt(event)
         }
         val modifiers = ctrlKeys.modifiers(device, KeyEvent.normalizeMetaState(event.metaState))
         val repeat = event.repeatCount > 0
@@ -404,6 +448,35 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             false
         }
     }
+
+    /** The arrow of a scroll shortcut never reaches the app, so its Alt would seem to be pressed alone,
+     * and Gboard opens fully on that. Other keys still say that Alt is held. Its release does go
+     * through, as Android waits for it after Alt+Tab. The right one may switch the language in other
+     * keyboard apps. */
+    private fun hidesAlt(event: KeyEvent): Boolean {
+        val right = event.keyCode == KeyEvent.KEYCODE_ALT_RIGHT
+        if (!right && event.keyCode != KeyEvent.KEYCODE_ALT_LEFT) return false
+        if (!touchOnly || !attached || !options.scroll || options.ctrl || event.isCtrlPressed || event.isMetaPressed ||
+            !power.isInteractive || keyguard.isKeyguardLocked || right && !usesGboard()) return false
+        val front = resolveWindow(packages) ?: return false
+        front.root.release()
+        return available(front.key)
+    }
+
+    /** The first keys after a touch would overtake it and land at the old cursor, or get lost while
+     * the keyboard app starts again. Android waits for this answer, and holding back the main thread
+     * keeps all keys in order. A key still down from before would repeat if its release came late. */
+    private fun waitForTouch(event: KeyEvent, down: Boolean) {
+        val code = event.deviceId to event.keyCode
+        if (!down) keysDown.remove(code)
+        if (!down || event.repeatCount > 0 || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) return
+        if (!event.isPrintingKey && event.keyCode !in editingKeys) return
+        keysDown[code] = event.eventTime
+        passing?.await(keysDown.values.min() + KEY_WAIT)
+    }
+
+    private val editingKeys = setOf(KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_FORWARD_DEL,
+        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER)
 
     /** Typing with no box focused is the clearest sign of a missed change. */
     private fun typed() {
@@ -486,15 +559,19 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         watch(FOLLOW)
     }
 
-    /** The keyboard moves the box without telling this service, so follow the focused box. */
+    /** The keyboard moves the box without telling this service, so follow the focused box. A scroll
+     * often takes the focus and the keyboard away, and then the same box comes down on its own. */
     private fun refreshBox(key: WindowKey) {
-        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
-        try {
-            if (!key.owns(node) || !node.refresh()) return
-            if (node.inputCandidate()) aim(key, node.field()) else if (node.acceptsText()) messageBox = null
-        } finally {
-            node.release()
+        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && key.owns(focused) && focused.refresh() && focused.acceptsText()) {
+            if (focused.inputCandidate()) aim(key, focused.field()) else messageBox = null
+            lastBox?.release()
+            lastBox = focused.takeIf { messageBox != null }
+            return if (lastBox == null) focused.release() else Unit
         }
+        focused?.release() // A web page has the focus itself once its box lost it.
+        val box = lastBox?.takeIf { it.hashCode() == messageBox?.second?.node && key.owns(it) } ?: return
+        if (box.refresh() && box.isVisibleToUser && box.inputCandidate()) aim(key, box.field())
     }
 
     /**
@@ -547,11 +624,14 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (gate.state != KeyboardGate.State.OPEN) return
         gate.hold()
         sent = false
-        mayReturn = !showing() && usesGboard()
+        mayReturn = !showing() && (Build.VERSION.SDK_INT >= 30 || usesGboard())
         if (softKeyboardController.showMode == SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         updatePrefs.edit().remove(RAISED).apply()
-        if (mayReturn) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
+        untold = mayReturn && Build.VERSION.SDK_INT >= 30
+        worker.removeCallbacks(settled)
+        worker.postDelayed(settled, NEWS_WAIT)
+        if (mayReturn && usesGboard()) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
         follow()
         worker.postDelayed(::wakeForeground, 700L) // The page changes size, which may drop the focus.
     }
@@ -599,13 +679,28 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (tries > 1) worker.postDelayed({ protect("화면 키보드") { returnNow(tries - 1, came) } }, 200L)
     }
 
-    /** Repeating the change while Gboard is fully open makes it stay down. Only once, as the user
-     * may also open it from its own bar. */
+    private var untold = false
+    private val settled = Runnable {
+        untold = false
+        if (!usesGboard()) mayReturn = false
+    }
+
+    /** Android tells a keyboard app of the change at once while it is on screen, but up to 10 s later
+     * while it is hidden. Until then it would still come up fully as soon as the box has the focus
+     * again, and Gboard also later. Repeating the change once it is asked to come up stops that. */
+    private fun tellAgain() = protect("화면 키보드") {
+        if (mayReturn && gate.state == KeyboardGate.State.HELD && !typing()) {
+            if (keyboardHeight() > 0) untold = false // It hears of this one at once.
+            softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
+            softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+        }
+    }
+
+    /** It came up fully all the same. Only once, as the user may also open it from its own bar. */
     private fun settleReturn() {
         if (!mayReturn || gate.state != KeyboardGate.State.HELD || typing() || !showing()) return
+        tellAgain()
         mayReturn = false
-        softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
-        softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         follow()
     }
 
@@ -645,11 +740,17 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
      * windows comes from the same place, so act once the layer is gone from it. */
     private fun whenClear(end: Long = now() + LAYER_WAIT, act: () -> Unit) {
         val clear = now() >= end || try {
+            readAfresh()
             windows.orEmpty().none { it.title?.toString() == TOUCH_LAYER }
         } catch (_: Exception) {
             true
         }
         if (clear) act() else worker.postDelayed({ guarded { whenClear(end, act) } }, 20L)
+    }
+
+    /** Android tells of a change in the window list only 80 ms later, and not while a key waits. */
+    private fun readAfresh() {
+        if (Build.VERSION.SDK_INT >= 33) clearCache()
     }
 
     private fun removeLayer() = protect("터치 감지") {
@@ -666,6 +767,13 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         // It may still be moving.
         if (gate.state == KeyboardGate.State.HELD && messageBox?.second?.bounds.let { it != null && it != field.bounds }) follow()
         messageBox = key to field
+    }
+
+    /** Asks the box itself, for a look that did not get as far as the box. */
+    private fun boxRemains(key: WindowKey): Boolean {
+        val (owner, field) = messageBox ?: return false
+        val box = lastBox?.takeIf { it.hashCode() == field.node } ?: return false
+        return owner == key && key.owns(box) && box.refresh() && box.isVisibleToUser && box.inputCandidate()
     }
 
     /** True if a touch at this point reaches the message box, not another window or a button inside
@@ -691,6 +799,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     /** Repeats the touch in the app first, so it can never land on a key, then brings the keyboard up. */
     private fun touched(touch: BoxTouch) = guarded {
+        val pass = Passing()
+        if (touch.finger && !touch.moved && keysCanWait) passing = pass
         val stamp = revision.get()
         val keys = inputRevision.get()
         val key = current
@@ -707,41 +817,90 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 Errors.record("touch", error)
                 false
             }
+        if (onBox) focusMoved = -1_000L
         val from = messageBox?.second?.bounds
-        val time = touch.duration.coerceIn(40L, 3_000L)
+        val time = if (touch.long || touch.moved) touch.duration.coerceAtMost(3_000L) else 40L
         val path = Path().apply {
             moveTo(touch.x, touch.y)
             if (touch.moved) lineTo(touch.endX, touch.endY)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, GESTURE_WAIT, time)).build()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, time)).build()
         Diagnostics.touched(onBox)
+        var passed = false
+        var away = 0L
+        // Watch again at once, unless something else needs the way clear.
+        fun watchAgain() {
+            if (!touch.finger || layerRest != away) return
+            layerRest = now()
+            worker.removeCallbacks(restoreLayer)
+            worker.post(restoreLayer)
+        }
         fun raise() = guarded {
-            if (onBox && key != null && stamp == revision.get() && gate.state == KeyboardGate.State.HELD) {
-                cycle.typing()
-                val raised = raiseKeyboard()
-                Diagnostics.raised(raised)
-                if (raised && !touch.long) worker.postDelayed({ guarded { nudge(key, touch, from, keys) } }, 250L)
-            }
+            pass.hold()
+            // Whoever already writes on the physical keyboard would only lose letters to the change.
+            val raised = onBox && !pass.typed && key != null && stamp == revision.get() &&
+                gate.state == KeyboardGate.State.HELD && inFront(key) && raiseKeyboard().also(Diagnostics::raised)
+            if (raised && !touch.long) worker.postDelayed({ guarded { nudge(key!!, touch, from, keys) } }, 250L)
+            if (raised) return@guarded letKeysGo(pass, app)
+            pass.over()
+            watchAgain()
+        }
+        fun done() {
+            if (passed) return
+            passed = true
+            pass.over()
+            if (!onBox) return watchAgain()
+            cycle.typing()
+            worker.postDelayed(::raise, if (keysCanWait) QUIET else 0L)
         }
         val callback = object : GestureResultCallback() {
-            override fun onCompleted(description: GestureDescription?) = raise()
-            override fun onCancelled(description: GestureDescription?) = raise()
+            override fun onCompleted(description: GestureDescription?) = done()
+            override fun onCancelled(description: GestureDescription?) = done()
         }
         whenClear {
             layerRest = rest
             // Another app came up meanwhile. The touch was not meant for it.
             val front = frontApp()
-            if (app != null && front != null && front != app) return@whenClear lowerLayer()
+            if (app != null && front != null && front != app) {
+                pass.over()
+                return@whenClear lowerLayer()
+            }
             lowerLayer(if (touch.finger) time else POINTER_REST)
-            if (!dispatchGesture(gesture, callback, worker)) raise()
+            away = layerRest
+            if (!dispatchGesture(gesture, callback, worker)) done()
+            // A key that waits holds up the callback too.
+            else worker.postDelayed({ if (pass.typed) done() }, time + 40L)
+            // A swipe is repeated as slowly as it was made, and the next touch may come before it ends.
+            // Android sends the rest of a touch where it began, so the layer need not stay away for it.
+            if (touch.moved) worker.postDelayed(::watchAgain, BEGUN)
         }
+    }
+
+    /** The keyboard would come up in whatever is in front by now. */
+    private fun inFront(key: WindowKey): Boolean {
+        readAfresh()
+        val front = resolveWindow(packages, key) ?: return false
+        front.root.release()
+        return front.key == key && available(key)
+    }
+
+    /** While the keyboard comes up, the keys wait and leaving the app takes it back at once. */
+    private fun letKeysGo(pass: Passing, app: String?, end: Long = now() + RESTART_WAIT) {
+        readAfresh()
+        if (now() >= end || showing()) pass.over()
+        val front = frontApp()
+        if (app != null && front != null && front != app) {
+            pass.over()
+            return releaseKeyboard()
+        }
+        if (now() < end) worker.postDelayed({ guarded { letKeysGo(pass, app, end) } }, 20L)
     }
 
     /** Null while Android cannot say. */
     private fun frontApp(): String? = try {
         rootInActiveWindow?.let { root ->
-            try { root.packageName?.toString() } finally { root.release() }
+            try { root.packageName?.toString()?.let(AppAliases::canonical) } finally { root.release() }
         }
     } catch (_: Exception) {
         null
@@ -807,57 +966,73 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     private data class Command(
         val key: WindowKey, val shortcut: Shortcut, val ticket: ShortcutHistory.Entry?, val stamp: Long,
-        val inputStamp: Long, val configurationStamp: Long, val deadline: Long,
+        val inputStamp: Long, val configurationStamp: Long, val deadline: Long, val sendStamp: Long, val number: Long,
+        val time: Long,
     )
 
     private fun queueShortcut(key: WindowKey, shortcut: Shortcut, ticket: ShortcutHistory.Entry?) {
         if (shortcut == Shortcut.SEND) typedAt = 0L // Ctrl+Enter ends the word.
-        shortcutRevision.incrementAndGet()
+        val number = shortcutRevision.incrementAndGet()
+        val time = now()
         val command = Command(key, shortcut, ticket, session.get(), inputRevision.get(), revision.get(),
-            now() + if (shortcut == Shortcut.SEND) 2_000L else 550L)
+            time + if (shortcut == Shortcut.SEND) 2_000L else 550L,
+            if (shortcut == Shortcut.SEND) sendRevision.incrementAndGet() else 0L, number, time)
         worker.post { protect("단축키") { execute(command) } }
     }
 
     private fun execute(command: Command, prior: SendAttempt? = null) {
         val key = command.key
+        if (prior == null) shortcutsRun = command.number
         val sending = command.shortcut == Shortcut.SEND
         val ticket = command.ticket
-        fun report(reason: String, search: String? = null, failed: Boolean = sending) =
-            Diagnostics.history.update(ticket, reason, search, failedSend = failed)
+        // From an accepted click or a tap on only the outcome is unknown, and the rest just reads it.
+        var pressed = prior?.pressed == true
+        fun report(reason: String, search: String? = null, failed: Boolean = sending) {
+            // A newer press took over before this one clicked anything, and tells how it went.
+            val replaced = prior == null && !pressed && command.sendStamp != sendRevision.get()
+            Diagnostics.history.update(ticket, reason, search, failedSend = failed && !replaced)
+        }
+        fun stopped(reason: String) = if (pressed) report(SENT_UNSEEN, failed = false) else report(reason)
         fun valid() = now() <= command.deadline && ServicePolicy.commandCurrent(
             command.configurationStamp == revision.get(), session.get() == command.stamp,
-            prior != null, !sending || command.inputStamp == inputRevision.get(),
+            prior != null, !sending || pressed || command.inputStamp == inputRevision.get(),
         )
-        if (command.configurationStamp != revision.get()) return report("화면 또는 설정 변경")
-        if (sending && pendingSend != null && ticket != pendingSend) return report("이전 전송 확인 중")
+        if (command.configurationStamp != revision.get()) return stopped("화면 또는 설정 변경")
+        if (sending && pendingSend != null && ticket != pendingSend) return report("이전 전송 확인 중", failed = false)
         if (prior != null) pendingSend = null
         try {
-            if (!valid() || !available(key)) return report("창·입력 변경 또는 시간 초과")
+            // Right after this app moved the focus, the press was still meant for the box before.
+            val misled = sending && prior == null && command.time < focusMoved + 1_000
+            if (misled || !valid() || !available(key)) return stopped("창·입력 변경 또는 시간 초과")
             val front = resolveWindow(packages, key, onBlocked = Diagnostics::blocked)
-                ?: return report("대상 창 확인 실패")
+                ?: return stopped("대상 창 확인 실패")
             val root = front.root
             val actions = try {
-                ChatActions(this, key, root, ::valid, { lowerLayer() }) { path -> stillForeground(key, path) }
+                ChatActions(this, key, root, ::valid, { lowerLayer() }, { gate.state == KeyboardGate.State.HELD }) { path -> stillForeground(key, path) }
             } catch (error: Exception) {
                 root.release()
                 throw error
             }
             try {
-                if (front.key != key) return report("활성 창 변경")
+                if (front.key != key) return stopped("활성 창 변경")
                 guardKeyboard()
-                if (!actions.scan(sending) || !valid() || !available(key)) return report("화면 탐색 중 변경")
+                if (!actions.scan(sending, if (pressed) prior?.field else memory[key], pressed) || !valid() || !available(key))
+                    return stopped("화면 탐색 중 변경")
                 actions.focusedField()?.let { remember(key, it) }
                 if (sending) {
-                    val result = actions.send(memory[key], prior) { session.get() == command.stamp }
+                    val result = if (prior != null && pressed) actions.outcome(prior)
+                        else actions.send(memory[key], prior) { session.get() == command.stamp }
                     val failure = prior != null && !prior.clickAccepted && prior.target.method != SendMatch.IME
                     val detail = if (prior != null && result.failed) {
                         listOfNotNull(prior.target.summary(), result.search).joinToString("\n")
                     } else result.search
-                    report(if (failure) "클릭 실패 응답 · ${result.reason}" else result.reason, detail, result.failed)
+                    report(if (failure && result.reason != SENT_UNSEEN) "클릭 실패 응답 · ${result.reason}" else result.reason, detail, result.failed)
                     val next = result.pending
                     if (next != null) {
+                        pressed = next.pressed
                         remember(key, next.field)
                         pendingSend = ticket
+                        pendingPressed = pressed
                         // Never keep nodes across a click. A rejected click may still have sent.
                         val followup = command.copy(deadline = now() + 1_700L)
                         worker.postDelayed({ protect("전송 확인") { execute(followup, next) } }, 500L)
@@ -877,7 +1052,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 try { actions.release() } finally { root.release() }
             }
         } catch (error: Exception) {
-            report("단축키 동작 오류")
+            stopped("단축키 동작 오류")
             Diagnostics.failure("단축키", error)
             Errors.record("shortcut", error)
         } finally {
@@ -933,6 +1108,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         worker.post {
             guarded {
                 cycle.moved(current?.takeIf { it.app == key.app } ?: key, time, raisesKeyboard = !attached)
+                if (gate.state == KeyboardGate.State.HELD && now() >= followUntil) follow()
                 schedule()
             }
         }
@@ -999,6 +1175,12 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         cycle.pause()
     }
 
+    /** Without this the deadline of an earlier change could already be over, and the page be read nonstop. */
+    private fun lookAgain(key: WindowKey) {
+        cycle.pause()
+        cycle.event(key, Change.CONTENT, now())
+    }
+
     private fun waitForInput(reason: String, missing: Boolean = false) {
         Diagnostics.checked(reason)
         cycle.recheck(now(), missing)
@@ -1043,7 +1225,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val key = front.key
         val root = front.root
         val scanEnd = now() + 900
-        val asked = shortcutRevision.get() // A shortcut waits for this scan and has a deadline of its own.
+        val asked = shortcutsRun // A shortcut waits for this scan and has a deadline of its own.
         val scan = InputScan(AndroidTree(key), root) {
             ticket == revision.get() && asked == shortcutRevision.get() && now() < scanEnd
         }
@@ -1060,15 +1242,27 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (!root.refresh()) return waitForInput("화면 갱신 중")
             if (scan.checkFocus()) return foundFocus(key, scan.remembered)
             if (gate.rising(now())) return waitForInput("입력란 터치 후 대기 중")
+            var read = false
             if (gate.state == KeyboardGate.State.OPEN) {
                 // A web page may report no focus for a moment while the keyboard resizes it.
                 if (lostAt == 0L) lostAt = now()
-                if (now() - lostAt < 300) return cycle.event(key, Change.CONTENT, now())
+                if (now() - lostAt < 300) return lookAgain(key)
+                read = true
+                readAfresh()
+                scan.run()
+                if (ticket != revision.get()) return cycle.pause()
+                if (scan.textFocused) return foundFocus(key, scan.remembered)
+                // A long page is read again piece by piece, and the box may be missing for longer than that.
+                if (scan.fields.none { !it.search } && now() - lostAt < 2_000) return lookAgain(key)
                 // Focus left the box, so what follows is this app's doing, not the user's finger.
-                if (!typing()) lowerKeyboard()
+                if (!typing()) {
+                    lowerKeyboard()
+                    // The box gets the focus back only once the keyboard may not follow it any more.
+                    return lookAgain(key)
+                }
             }
             if (!Diagnostics.attempts.available(SystemClock.elapsedRealtime())) return waitForInput("분당 시도 제한")
-            scan.run()
+            if (!read) scan.run()
             if (ticket != revision.get()) return cycle.pause()
             if (scan.textFocused) return foundFocus(key, scan.remembered)
             if (asked != shortcutRevision.get()) return cycle.event(key, Change.CONTENT, now())
@@ -1078,13 +1272,21 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             val choice = FocusPolicy.choose(scan.fields, previous, front.width, screenBounds().height)
             Diagnostics.scanned(scan.report(key.app, previous, choice))
             if (choice == null) {
-                messageBox = null
-                removeLayer()
+                // A long page is not read to its end, where the box is, and a touch may come right now.
+                if (!scan.complete && boxRemains(key)) {
+                    lastBox?.let { aim(key, it.field()) } // It may have moved.
+                    placeLayer(key)
+                } else {
+                    messageBox = null
+                    removeLayer()
+                }
                 if (scan.complete && scan.fields.isEmpty() && memory[key] == null) cycle.blank(now())
                 return waitForInput(scan.missingReason(), true)
             }
             aim(key, choice.field)
             val node = scan.node(choice.field)
+            lastBox?.release()
+            lastBox = AccessibilityNodeInfo.obtain(node)
             val field = node.field()
             if (!node.stillInput(key, field)) return waitForInput("입력칸 변경 중", true)
             if (node.isFocused) return foundFocus(key, node.field())
@@ -1131,13 +1333,20 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     return waitForInput("탭 위치 불확실")
                 }
                 if (ticket != revision.get() || !available(key)) return stop("창 또는 설정 변경")
+                if (asked != shortcutRevision.get()) return cycle.event(key, Change.CONTENT, now())
                 if (!Diagnostics.attempts.reserve(SystemClock.elapsedRealtime())) return waitForInput("분당 시도 제한")
                 pendingVerification = key to action
+                if (memory[key]?.let { it.node != field.node && !it.matches(field) } == true) focusMoved = now()
                 when (action) {
                     Action.FOCUS -> node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                     Action.CLICK -> node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     Action.PARENT -> parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     Action.TAP -> tap(field.left + field.width / 2f, field.bounds.centerY.toFloat())
+                }
+                if (untold) {
+                    // The page has asked for the keyboard by then. A tap takes 120 ms itself.
+                    worker.postDelayed(::tellAgain, if (action == Action.TAP) 170L else 50L)
+                    follow()
                 }
                 // Check both the node and the actual input focus. The next pass also
                 // verifies asynchronous transitions before advancing the ladder.
@@ -1174,17 +1383,24 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         session.incrementAndGet()
         shortcuts.clear()
         ctrlKeys.clear()
+        keysDown.clear()
         revision.incrementAndGet()
         if (!::worker.isInitialized) return
         worker.removeCallbacksAndMessages(null)
+        val number = shortcutRevision.get()
         worker.post {
+            shortcutsRun = number
             protect("예약 작업 취소") {
                 current = null
-                Diagnostics.history.update(pendingSend, "화면 또는 설정 변경", failedSend = true)
+                Diagnostics.history.update(pendingSend, if (pendingPressed) SENT_UNSEEN else "화면 또는 설정 변경",
+                    failedSend = !pendingPressed)
                 pendingSend = null
                 pendingVerification = null
                 memory.clear()
                 messageBox = null
+                lastBox?.release()
+                lastBox = null
+                if (untold) worker.postDelayed(settled, NEWS_WAIT)
                 releaseKeyboard()
                 cycle.reset()
             }
