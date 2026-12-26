@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.AttachedSurfaceControl
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -33,6 +34,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowAccessibilityNodeInfo
 import org.robolectric.shadows.ShadowAccessibilityService
+import org.robolectric.shadows.ShadowView
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 
@@ -53,6 +55,16 @@ class FocusShadow : ShadowAccessibilityService() {
 @Implements(AccessibilityNodeInfo::class)
 class NodeShadow : ShadowAccessibilityNodeInfo() {
     @Implementation fun findFocus(focus: Int): AccessibilityNodeInfo? = FocusShadow.focused?.let { AccessibilityNodeInfo.obtain(it) }
+}
+
+/** Views have no window here, so this takes what the layer tells Android about its hole. */
+@Implements(View::class)
+class LayerShadow : ShadowView() {
+    @Implementation fun getRootSurfaceControl(): AttachedSurfaceControl =
+        ReflectionHelpers.createDelegatingProxy(AttachedSurfaceControl::class.java, this)
+    fun setTouchableRegion(area: Region?) { region = area }
+
+    companion object { var region: Region? = null }
 }
 
 /** The service on a made-up screen: 411 x 891 dp, the chat box near the bottom. */
@@ -349,6 +361,7 @@ class KeeperServiceTest {
 
     @Test fun aPageThatLeavesTheBoxOutIsNotReadNonstop() {
         show(keyboard = 300)
+        var asked = 0
         val cycle = get<FocusCycle>("cycle")
         for ((ago, state) in listOf(100L to KeyboardGate.State.OPEN, 1_000L to KeyboardGate.State.OPEN, 2_000L to KeyboardGate.State.HELD)) {
             cycle.reset(key)
@@ -356,8 +369,12 @@ class KeeperServiceTest {
             gate.open(SystemClock.uptimeMillis())
             gate.closed(SystemClock.uptimeMillis(), showing = true)
             set("lostAt", SystemClock.uptimeMillis() - ago)
+            // By then the box is there again, only without the focus. It must not get it in the same moment.
+            if (state == KeyboardGate.State.HELD) shadowOf(root).addChild(
+                box().apply { shadowOf(this).setOnPerformActionListener { _, _ -> asked++; true } })
             call("inspect", key, get<AtomicLong>("revision").get())
             assertEquals(state, gate.state)
+            assertEquals(0, asked)
             assertTrue(cycle.due!! >= SystemClock.uptimeMillis() + 400)
         }
     }
@@ -372,8 +389,12 @@ class KeeperServiceTest {
         gestureOver()
         later(50)
         FocusShadow.shown = ::other
+        Diagnostics.raised(false)
         later(60)
         assertEquals(SHOW_MODE_AUTO, mode)
+        // Not even tried, or this would be false again.
+        assertTrue(Diagnostics.keyboardRefused)
+        Diagnostics.raised(true)
         // Right after it was allowed.
         show(box())
         touch()
@@ -505,7 +526,7 @@ class KeeperServiceTest {
         assertTrue(waited(down(KeyEvent.KEYCODE_A)) < 200)
     }
 
-    @Test fun aMouseOrPenGetsTheBoxToItself() {
+    @Test @Config(shadows = [LayerShadow::class]) fun aMouseOrPenGetsTheBoxToItself() {
         show()
         var pointer = 0
         val got = mutableListOf<BoxTouch>()
@@ -531,7 +552,12 @@ class KeeperServiceTest {
         view.dispatchGenericMotionEvent(event(MotionEvent.ACTION_HOVER_ENTER, MotionEvent.TOOL_TYPE_STYLUS, InputDevice.SOURCE_STYLUS))
         assertEquals(1, pointer)
         // The window stays, open only where the mouse is.
-        fun hole() = TouchLayer::class.java.getDeclaredField("mouse").apply { isAccessible = true }.get(own)
+        fun hole(): Any? {
+            val mouse = TouchLayer::class.java.getDeclaredField("mouse").apply { isAccessible = true }.get(own)
+            // What Android was told.
+            assertEquals(mouse != null, LayerShadow.region != null)
+            return mouse
+        }
         press(MotionEvent.TOOL_TYPE_FINGER, InputDevice.SOURCE_TOUCHSCREEN)
         assertNull(hole())
         assertNull(press(MotionEvent.TOOL_TYPE_MOUSE, mouse, MotionEvent.BUTTON_SECONDARY))
