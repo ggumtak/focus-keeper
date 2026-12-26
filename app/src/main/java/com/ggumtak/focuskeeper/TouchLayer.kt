@@ -76,7 +76,7 @@ internal class TouchLayer(
     private val manager by lazy { requireNotNull(service.getSystemService(WindowManager::class.java)) }
     private var view: View? = null
     private var area: BoxBounds? = null
-    private val hole by lazy { (12 * service.resources.displayMetrics.density).toInt() }
+    private val hole by lazy { (8 * service.resources.displayMetrics.density).toInt() }
     // Where the mouse was last seen on the box. It tells nothing while it rests, so its next click must get through.
     private var mouse: Pair<Int, Int>? = null
     val placed get() = view != null
