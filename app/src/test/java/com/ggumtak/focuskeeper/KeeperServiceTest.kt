@@ -630,11 +630,12 @@ class KeeperServiceTest {
     }
 
     @Test fun theBoxKeepsTheFocusForTheNextLetters() {
-        for (focus in listOf(true, false)) for (accepted in listOf(true, false)) for (open in listOf(false, true)) {
+        for (focus in listOf(true, false)) for (accepted in listOf(true, false)) for (open in listOf(false, true)) for (shown in listOf(true, false)) {
             var focused = 0
             var left = false
             val field = chat(700, focus, "hi", sent = { left = true; accepted })
-            NodeShadow.onRefresh = { if (left && it.isEditable) it.isFocused = false }
+            // The page may also not show where the focus went.
+            NodeShadow.onRefresh = { if (left) it.isFocused = shown && it.contentDescription == "Send" }
             shadowOf(field).setOnPerformActionListener { action, _ ->
                 if (action == AccessibilityNodeInfo.ACTION_FOCUS) focused += clicks
                 true
@@ -643,7 +644,7 @@ class KeeperServiceTest {
             if (open) gate.open(SystemClock.uptimeMillis()) else gate.hold()
             press()
             later(50)
-            assertEquals(if (focus && accepted && !open) 1 else 0, focused)
+            assertEquals(if (focus && accepted && !open && shown) 1 else 0, focused)
             NodeShadow.onRefresh = {}
             result(press())
         }
