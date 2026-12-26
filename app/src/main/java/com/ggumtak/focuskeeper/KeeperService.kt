@@ -69,6 +69,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val ctrlKeys = CtrlTracker()
     private val inputRevision = AtomicLong()
     private val shortcutRevision = AtomicLong()
+    private var shortcutsRun = 0L // The last shortcut the worker got to.
     private val sendRevision = AtomicLong()
     private var pendingSend: ShortcutHistory.Entry? = null
     private var pendingPressed = false
@@ -89,6 +90,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var current: WindowKey? = null
     private var scheduledRevision = 0L
     private var pendingVerification: Pair<WindowKey, Action>? = null
+    private var pendingSince = 0L
     private val memory = linkedMapOf<WindowKey, Field>()
     // A restarted app gets a new window ID. Never holds search or password boxes.
     private val appMemory = mutableMapOf<String, Field>()
@@ -809,20 +811,21 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     private data class Command(
         val key: WindowKey, val shortcut: Shortcut, val ticket: ShortcutHistory.Entry?, val stamp: Long,
-        val inputStamp: Long, val configurationStamp: Long, val deadline: Long, val sendStamp: Long,
+        val inputStamp: Long, val configurationStamp: Long, val deadline: Long, val sendStamp: Long, val number: Long,
     )
 
     private fun queueShortcut(key: WindowKey, shortcut: Shortcut, ticket: ShortcutHistory.Entry?) {
         if (shortcut == Shortcut.SEND) typedAt = 0L // Ctrl+Enter ends the word.
-        shortcutRevision.incrementAndGet()
+        val number = shortcutRevision.incrementAndGet()
         val command = Command(key, shortcut, ticket, session.get(), inputRevision.get(), revision.get(),
             now() + if (shortcut == Shortcut.SEND) 2_000L else 550L,
-            if (shortcut == Shortcut.SEND) sendRevision.incrementAndGet() else 0L)
+            if (shortcut == Shortcut.SEND) sendRevision.incrementAndGet() else 0L, number)
         worker.post { protect("단축키") { execute(command) } }
     }
 
     private fun execute(command: Command, prior: SendAttempt? = null) {
         val key = command.key
+        if (prior == null) shortcutsRun = command.number
         val sending = command.shortcut == Shortcut.SEND
         val ticket = command.ticket
         // From an accepted click or a tap on only the outcome is unknown, and the rest just reads it.
@@ -856,7 +859,12 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 guardKeyboard()
                 if (!actions.scan(sending, if (pressed) prior?.field else memory[key], pressed) || !valid() || !available(key))
                     return stopped("화면 탐색 중 변경")
-                actions.focusedField()?.let { remember(key, it) }
+                val focused = actions.focusedField()
+                // This app has just moved the focus to another box, and the press was meant for the one before.
+                if (sending && prior == null && focused != null && pendingVerification?.first == key &&
+                    now() - pendingSince < 1_000 && memory[key].let { it != null && it.node != focused.node }
+                ) return stopped("창·입력 변경 또는 시간 초과")
+                focused?.let { remember(key, it) }
                 if (sending) {
                     val result = if (prior != null && pressed) actions.outcome(prior)
                         else actions.send(memory[key], prior) { session.get() == command.stamp }
@@ -1056,7 +1064,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val key = front.key
         val root = front.root
         val scanEnd = now() + 900
-        val asked = shortcutRevision.get() // A shortcut waits for this scan and has a deadline of its own.
+        val asked = shortcutsRun // A shortcut waits for this scan and has a deadline of its own.
         val scan = InputScan(AndroidTree(key), root) {
             ticket == revision.get() && asked == shortcutRevision.get() && now() < scanEnd
         }
@@ -1144,14 +1152,19 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     return waitForInput("탭 위치 불확실")
                 }
                 if (ticket != revision.get() || !available(key)) return stop("창 또는 설정 변경")
+                if (asked != shortcutRevision.get()) return cycle.event(key, Change.CONTENT, now())
+                val used = memory[key]?.node
                 if (!Diagnostics.attempts.reserve(SystemClock.elapsedRealtime())) return waitForInput("분당 시도 제한")
                 pendingVerification = key to action
+                pendingSince = now()
                 when (action) {
                     Action.FOCUS -> node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                     Action.CLICK -> node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     Action.PARENT -> parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     Action.TAP -> tap(field.left + field.width / 2f, field.bounds.centerY.toFloat())
                 }
+                // A send pressed during this was meant for the box used before, not for the one focused now.
+                if (asked != shortcutRevision.get() && used != null && used != node.hashCode()) inputRevision.incrementAndGet()
                 // Check both the node and the actual input focus. The next pass also
                 // verifies asynchronous transitions before advancing the ladder.
                 if (node.refresh() && node.isFocused && node.inputCandidate()) {
@@ -1190,7 +1203,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         revision.incrementAndGet()
         if (!::worker.isInitialized) return
         worker.removeCallbacksAndMessages(null)
+        val number = shortcutRevision.get()
         worker.post {
+            shortcutsRun = number
             protect("예약 작업 취소") {
                 current = null
                 Diagnostics.history.update(pendingSend, if (pendingPressed) SENT_UNSEEN else "화면 또는 설정 변경",

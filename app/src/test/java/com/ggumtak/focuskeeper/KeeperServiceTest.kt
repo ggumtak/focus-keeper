@@ -404,10 +404,75 @@ class KeeperServiceTest {
         assertEquals(0, saved)
         assertEquals(0, mainSent(600, 600, true, null, scrolls = true, save = true))
         assertEquals(1, saved)
+        // The message box has its new top and its old bottom for a moment.
+        val edit = node(Rect(20, 620, 310, 680), "android.widget.EditText", edit = true).apply { text = "edit" }
+        chat(700, false, "main", edit).apply { setBoundsInScreen(Rect(20, 700, 310, 660)); isVisibleToUser = false }
+        remember(600, edit)
+        assertEquals(0, result(press()).first)
         // Behind the message box in use it is no reason not to send.
         val behind = node(Rect(20, 680, 310, 740), "android.widget.EditText", edit = true).apply { text = "edit" }
         chat(700, true, "main", behind)
         assertEquals(1, result(press()).first)
+    }
+
+    @Test fun aBoxFocusedByTheAppAfterThePressIsNotSent() {
+        // The press comes right before the focus is given, or while it is.
+        var last = 0
+        for (same in listOf(false, true)) for (before in listOf(false, true)) {
+            Diagnostics.attempts.count(Long.MAX_VALUE) // Forgets the other tests, there is a limit for each minute.
+            val field = chat(700, false, "main")
+            if (same) remember(700) else remember(300, box())
+            var focused = 0
+            var looks = 0
+            var ticket: ShortcutHistory.Entry? = null
+            shadowOf(field).setOnPerformActionListener { action, _ ->
+                if (action == AccessibilityNodeInfo.ACTION_FOCUS) {
+                    if (focused++ == 0 && !before) last = looks
+                    field.isFocused = true
+                    FocusShadow.focused = field
+                    if (!before && ticket == null) ticket = press()
+                }
+                true
+            }
+            get<FocusCycle>("cycle").reset()
+            NodeShadow.onRefresh = { if (it.text?.toString() == "main" && ++looks == last && before) ticket = press() }
+            call("wakeForeground")
+            for (i in 1..100) if (ticket == null) later(20)
+            NodeShadow.onRefresh = {}
+            assertEquals("$same $before", before, focused == 0)
+            assertEquals("$same $before", if (same) 1 else 0, result(ticket!!).first)
+        }
+    }
+
+    @Test fun aFocusTheAppGaveJustBeforeThePressIsNotFollowed() {
+        for (same in listOf(false, true)) for (waiting in listOf(false, true)) {
+            Diagnostics.attempts.count(Long.MAX_VALUE)
+            val field = chat(700, false, "main")
+            if (same) remember(700) else remember(300, box())
+            var asked = false
+            shadowOf(field).setOnPerformActionListener { action, _ ->
+                // A web page takes a moment to follow.
+                if (action == AccessibilityNodeInfo.ACTION_FOCUS) asked = true
+                true
+            }
+            get<FocusCycle>("cycle").reset()
+            if (waiting) {
+                // A look at the screen was due before the press and runs first.
+                get<FocusCycle>("cycle").event(key, Change.CONTENT, SystemClock.uptimeMillis())
+                val ticket = press()
+                SystemClock.sleep(500)
+                call("inspect", key, get<AtomicLong>("revision").get())
+                assertFalse(asked)
+                assertEquals("$same", if (same) 1 else 0, result(ticket).first)
+                continue
+            }
+            call("wakeForeground")
+            for (i in 1..100) if (!asked) later(20)
+            assertTrue(asked)
+            field.isFocused = true
+            FocusShadow.focused = field
+            assertEquals("$same", if (same) 1 else 0, result(press()).first)
+        }
     }
 
     @Test fun anotherDraftInTheSamePlaceIsNotSent() {
@@ -545,11 +610,12 @@ class KeeperServiceTest {
         for (scrolls in listOf(true, false)) for (focus in listOf(true, false)) {
             val rows = node(Rect(0, 110, 411, 690), "android.widget.ScrollView").apply { isScrollable = scrolls }
             repeat(900) { shadowOf(rows).addChild(node(Rect(0, 110 + it, 411, 130 + it), "android.widget.TextView")) }
-            chat(700, focus, "hi", rows, sent = { true })
+            var reads = 0
+            chat(700, focus, "hi", rows, sent = { reads = NodeShadow.reads; true })
             remember(640)
             NodeShadow.reads = 0
             assertTrue(result(press()).third)
-            assertTrue("$scrolls $focus ${NodeShadow.reads}", NodeShadow.reads < 100)
+            assertTrue("$scrolls $focus $reads", reads in 1 until 100)
         }
     }
 
@@ -576,6 +642,38 @@ class KeeperServiceTest {
         assertEquals(0, moving("other") {}.first)
         assertEquals(0, moving("hi") { typeKey() }.first)
         assertEquals(0, moving("hi") { set("attached", false); get<AtomicLong>("session").incrementAndGet() }.first)
+    }
+
+    @Test fun aBoxThatMovesDuringTheLookIsStillSentFromOnce() {
+        // Its last step comes at any of the looks at it.
+        for (step in 1..3) {
+            val field = chat(700, false, "hi")
+            remember(640)
+            field.setBoundsInScreen(Rect(20, 690, 310, 750))
+            var looks = 0
+            NodeShadow.onRefresh = {
+                if (it.text?.toString() == "hi" && ++looks == step) it.setBoundsInScreen(Rect(20, 700, 310, 760))
+            }
+            val sent = result(press())
+            NodeShadow.onRefresh = {}
+            assertEquals("$step", if (step < 3) Triple(1, emptied, false) else Triple(0, "입력란을 확인할 수 없음", true), sent)
+        }
+        // Only the box was read anew, and its button seems to be where it was.
+        val rows = node(Rect(0, 110, 411, 690), "android.widget.ScrollView").apply { isScrollable = true }
+        repeat(900) { shadowOf(rows).addChild(node(Rect(0, 110 + it, 411, 130 + it), "android.widget.TextView")) }
+        var reads = 0
+        val go = button(Rect(320, 400, 380, 460)).apply { contentDescription = "Send" }
+        shadowOf(go).setOnPerformActionListener { action, _ ->
+            if (action == AccessibilityNodeInfo.ACTION_CLICK) { clicks++; reads = NodeShadow.reads; chat(700, false, null) }
+            true
+        }
+        show(rows, node(Rect(20, 700, 310, 760), "android.widget.EditText", edit = true).apply { text = "hi" }, go)
+        remember(400)
+        NodeShadow.onRefresh = { if (it.contentDescription == "Send") it.setBoundsInScreen(Rect(320, 700, 380, 760)) }
+        NodeShadow.reads = 0
+        assertEquals(Triple(1, emptied, false), result(press()))
+        NodeShadow.onRefresh = {}
+        assertTrue("$reads", reads in 1 until 100)
     }
 
     @Test fun theLayerIsBackRightAfterASwipe() {

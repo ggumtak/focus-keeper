@@ -65,6 +65,7 @@ internal class ChatActions(
     private var pressing = false // A send that has clicked nothing yet.
     private var pressed = false
     private var draftSeen: CharSequence? = null
+    private var buttonsFresh = false
 
     /** [known] is the box used last, or once [pressed] the one the message was sent from. */
     fun scan(sending: Boolean, known: Field? = null, pressed: Boolean = false): Boolean {
@@ -74,7 +75,7 @@ internal class ChatActions(
         val until = SystemClock.uptimeMillis() + 400
         while (pass(sending)) {
             // Nothing was clicked yet, so looking again is safe while no key or touch came.
-            settling() ?: return true
+            if (settling() == null && steady()) return true
             if (SystemClock.uptimeMillis() > until) return true
             release()
             SystemClock.sleep(40)
@@ -94,6 +95,14 @@ internal class ChatActions(
     private fun settling(): AccessibilityNodeInfo? {
         if (!pressing) return null
         return SendPolicy.settling(inputs.map { it.field() }, focusedIndex(), known)?.let { inputs[it] }
+    }
+
+    /** False if the box moved while it was looked at, so the button may have moved too. */
+    private fun steady(): Boolean {
+        if (!pressing) return true
+        val box = SendPolicy.input(inputs.map { it.field() }, focusedIndex(), known)?.let { inputs[it] } ?: return true
+        val seen = box.field()
+        return !box.refresh() || seen.matches(box.field())
     }
 
     private fun focusedIndex() = inputs.indexOfFirst { it.isFocused }.takeIf { it >= 0 }
@@ -146,9 +155,15 @@ internal class ChatActions(
     private fun namedRow(): BoxBounds? {
         val fields = inputs.map { it.field() }
         val box = SendPolicy.input(fields, focusedIndex(), known)?.let { fields[it].bounds } ?: return null
-        return box.takeIf {
-            buttons.any { b -> candidate(b, box)?.let { it.enabled && (it.match == SendMatch.ID || it.match == SendMatch.LABEL) } == true }
+        fun named() = buttons.any { b ->
+            candidate(b, box)?.let { it.enabled && (it.match == SendMatch.ID || it.match == SendMatch.LABEL) } == true
         }
+        if (named()) return box
+        // The box was read anew, but a button from the cache may still be where it was before.
+        if (!pressing || buttonsFresh) return null
+        buttonsFresh = true
+        buttons.forEach { it.node.refresh() }
+        return box.takeIf { named() }
     }
 
     private fun visit(node: AccessibilityNodeInfo, sending: Boolean, ancestor: Control?, depth: Int) {
@@ -241,6 +256,7 @@ internal class ChatActions(
         foreignFocus = false
         complete = true
         screenComplete = false
+        buttonsFresh = false
     }
 
     private fun validWindow(path: BoxBounds? = null) = current() && available(path) && current()
@@ -321,7 +337,9 @@ internal class ChatActions(
         if (control.nested && match != SendMatch.STOP) return null
         // Beside another box it sends what is in there.
         val own = if (SendPolicy.beside(box, input, input)) 1 else 0
-        if (match != SendMatch.STOP && inputs.count { it.isVisibleToUser && SendPolicy.beside(box, it.box(), input) } > own) return null
+        if (match != SendMatch.STOP &&
+            inputs.count { (it.isVisibleToUser || !it.box().valid) && SendPolicy.beside(box, it.box(), input) } > own
+        ) return null
         return SendButton(box, !control.incomplete, true, node.isEnabled, match, node.viewIdResourceName)
     }
 
