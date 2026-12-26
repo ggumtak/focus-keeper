@@ -31,6 +31,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
+import org.robolectric.annotation.RealObject
 import org.robolectric.shadows.ShadowAccessibilityNodeInfo
 import org.robolectric.shadows.ShadowAccessibilityService
 import org.robolectric.util.ReflectionHelpers
@@ -52,7 +53,21 @@ class FocusShadow : ShadowAccessibilityService() {
 
 @Implements(AccessibilityNodeInfo::class)
 class NodeShadow : ShadowAccessibilityNodeInfo() {
+    @RealObject private lateinit var node: AccessibilityNodeInfo
     @Implementation fun findFocus(focus: Int): AccessibilityNodeInfo? = FocusShadow.focused?.let { AccessibilityNodeInfo.obtain(it) }
+    @Implementation public override fun getChild(index: Int): AccessibilityNodeInfo? = super.getChild(index).also { reads++ }
+    @Implementation public override fun refresh(): Boolean {
+        onRefresh(node)
+        if (node.isEditable) newDraft?.let { node.text = it }
+        return super.refresh()
+    }
+
+    companion object {
+        var reads = 0
+        /** What a box holds once it is read again, not when it was first found. */
+        var newDraft: String? = null
+        var onRefresh: (AccessibilityNodeInfo) -> Unit = {}
+    }
 }
 
 /** The service on a made-up screen: 411 x 891 dp, the chat box near the bottom. */
@@ -298,32 +313,197 @@ class KeeperServiceTest {
         }
     }
 
-    private fun send(focusAfter: Long?): Pair<Int, String> {
-        var clicks = 0
-        fun chat(top: Int, focus: Boolean, words: String?) {
-            val go = button(Rect(320, top, 380, top + 60)).apply { contentDescription = "Send" }
-            shadowOf(go).setOnPerformActionListener { action, _ ->
-                if (action == AccessibilityNodeInfo.ACTION_CLICK) { clicks++; chat(700, false, null) }
-                true
-            }
-            val field = node(Rect(20, top, 310, top + 60), "android.widget.EditText", edit = true, focus = focus).apply { text = words }
-            show(node(Rect(20, 60, 380, 110), "android.widget.EditText", edit = true), field, go)
-            FocusShadow.focused = field.takeIf { focus }
+    private var clicks = 0
+
+    /** A chat whose box sits at [top]. [sent] is what a click on Send does, and what it reports. */
+    private fun chat(top: Int, focus: Boolean, words: String?, vararg more: AccessibilityNodeInfo,
+        sent: () -> Boolean = { chat(700, false, null); true }): AccessibilityNodeInfo {
+        val go = button(Rect(320, top, 380, top + 60)).apply { contentDescription = "Send" }
+        shadowOf(go).setOnPerformActionListener { action, _ ->
+            if (action != AccessibilityNodeInfo.ACTION_CLICK) true else { clicks++; sent() }
         }
-        chat(400, focusAfter == 0L, "hi")
-        get<MutableMap<*, *>>("memory").clear()
-        val ticket = Diagnostics.history.record(app, true, ShortcutKey.ENTER, KeyModifiers(true, false, false, false, false), true, false, "")
-        call("queueShortcut", key, Shortcut.SEND, ticket)
-        if (focusAfter != null && focusAfter > 0) { later(focusAfter); chat(400, true, "hi") }
-        later(3_000)
-        return clicks to Diagnostics.history.snapshot().first { it.id == ticket!!.id }.outcome
+        val field = node(Rect(20, top, 310, top + 60), "android.widget.EditText", edit = true, focus = focus).apply { text = words }
+        show(node(Rect(20, 60, 380, 110), "android.widget.EditText", edit = true), *more, field, go)
+        FocusShadow.focused = field.takeIf { focus }
+        return field
     }
 
-    @Test fun aSendIsPressedOnceAndNotCalledFailedWhenTheBoxIsGone() {
-        assertEquals(1 to "전송 누름 · 결과 확인 못 함", send(0))
-        // Never tried again later: by then it could be another conversation with its own draft.
-        assertEquals(0, send(200).first)
-        assertEquals(0, send(null).first)
+    private fun press(): ShortcutHistory.Entry {
+        val ticket = Diagnostics.history.record(app, true, ShortcutKey.ENTER, KeyModifiers(true, false, false, false, false), true, false, "처리 대기")!!
+        get<AtomicLong>("inputRevision").incrementAndGet()
+        call("queueShortcut", key, Shortcut.SEND, ticket)
+        return ticket
+    }
+
+    private fun typeKey() { get<AtomicLong>("inputRevision").incrementAndGet() }
+
+    /** Clicks on Send, the outcome of the press, and whether it is listed as failed. */
+    private fun result(ticket: ShortcutHistory.Entry): Triple<Int, String, Boolean> {
+        later(3_000)
+        return Triple(clicks, Diagnostics.history.snapshot().first { it.id == ticket.id }.outcome,
+            Diagnostics.history.failedSends().any { it.id == ticket.id }).also { clicks = 0; NodeShadow.newDraft = null }
+    }
+
+    private val emptied = "전송 후 입력칸 비움 확인"
+    private val unseen = "전송 누름 · 결과 확인 못 함"
+    private fun remember(top: Int?) {
+        get<MutableMap<WindowKey, Field>>("memory").apply {
+            clear()
+            if (top != null) put(key, Field(null, 20, top, 310, top + 60, type = "android.widget.EditText", pkg = app))
+        }
+    }
+
+    @Test fun aSendIsPressedOnceAndNeverAgainLater() {
+        chat(400, true, "hi")
+        assertEquals(Triple(1, emptied, false), result(press()))
+        // By then it could be another conversation with its own draft.
+        chat(400, false, "hi")
+        remember(null)
+        val ticket = press()
+        later(200)
+        chat(400, true, "hi")
+        assertEquals(Triple(0, "입력란을 확인할 수 없음", true), result(ticket))
+    }
+
+    @Test fun aBoxThatLostTheFocusAndCameDownIsStillSentFrom() {
+        chat(700, false, "hi")
+        remember(640)
+        assertEquals(Triple(1, emptied, false), result(press()))
+        // Two that look alike, and one of another shape.
+        chat(700, false, "hi", node(Rect(20, 300, 310, 360), "android.widget.EditText", edit = true).apply { text = "edit" })
+        remember(640)
+        assertEquals(0, result(press()).first)
+        chat(700, false, "hi")
+        get<MutableMap<WindowKey, Field>>("memory")[key] = Field(null, 20, 640, 200, 700, type = "android.widget.EditText")
+        assertEquals(0, result(press()).first)
+    }
+
+    @Test fun anotherDraftInTheSamePlaceIsNotSent() {
+        for (focus in listOf(true, false)) for (now in listOf("other", "", null)) {
+            chat(700, focus, "hi there")
+            remember(700)
+            NodeShadow.newDraft = now
+            assertEquals("$focus $now", if (now == null) 1 else 0, result(press()).first)
+        }
+        chat(700, true, "hi ther")
+        NodeShadow.newDraft = "hi there"
+        assertEquals(1, result(press()).first)
+    }
+
+    @Test fun aSentMessageIsNotListedAsFailed() {
+        fun outcome(after: () -> Unit): Triple<Int, String, Boolean> {
+            chat(700, true, "hi")
+            val ticket = press()
+            later(100)
+            after()
+            return result(ticket)
+        }
+        assertEquals(Triple(1, emptied, false), outcome {})
+        assertEquals(Triple(1, unseen, false), outcome { show() }) // The box is gone.
+        assertEquals(Triple(1, unseen, false), outcome { FocusShadow.shown = { emptyList() } })
+        assertEquals(Triple(1, unseen, false), outcome { root.packageName = "com.other" })
+        assertEquals(Triple(1, unseen, false), outcome { set("attached", false) })
+        assertEquals(Triple(1, unseen, false), outcome { call("cancelPending") })
+        // The next message, and then a box that is still empty.
+        assertEquals(Triple(1, unseen, false), outcome { typeKey(); chat(700, true, "n") })
+        assertEquals(Triple(1, emptied, false), outcome { typeKey() })
+        FocusShadow.shown = { error("unreadable") }
+        val ticket = Diagnostics.history.record(app, true, ShortcutKey.ENTER, KeyModifiers(true, false, false, false, false), true, false, "")!!
+        call("queueShortcut", key, Shortcut.SEND, ticket)
+        assertEquals(Triple(0, "단축키 동작 오류", true), result(ticket))
+    }
+
+    @Test fun theBoxKeepsTheFocusForTheNextLetters() {
+        for (focus in listOf(true, false)) for (accepted in listOf(true, false)) for (open in listOf(false, true)) {
+            var focused = 0
+            shadowOf(chat(700, focus, "hi", sent = { accepted })).setOnPerformActionListener { action, _ ->
+                if (action == AccessibilityNodeInfo.ACTION_FOCUS) focused += clicks
+                true
+            }
+            remember(700)
+            if (open) gate.open(SystemClock.uptimeMillis()) else gate.hold()
+            press()
+            later(50)
+            assertEquals(if (focus && accepted && !open) 1 else 0, focused)
+            result(press())
+        }
+    }
+
+    @Test fun aSecondPressIsNotAFailure() {
+        // While the first is being checked.
+        chat(700, true, "hi")
+        val first = press()
+        later(100)
+        val second = press()
+        assertEquals(Triple(1, "이전 전송 확인 중", false), result(second))
+        assertEquals(Triple(0, emptied, false), result(first))
+        // Before the first did anything.
+        chat(700, true, "hi")
+        val early = press()
+        val late = press()
+        assertEquals(Triple(1, emptied, false), result(late))
+        assertFalse(result(early).third)
+    }
+
+    @Test fun aPressThatSentNothingIsListedAsFailed() {
+        chat(700, true, "hi", sent = { true })
+        assertEquals(Triple(1, "전송 확인 실패 · 입력칸에 내용 남음", true), result(press()))
+        chat(700, true, "hi", sent = { true })
+        val pressed = press()
+        later(100)
+        press()
+        assertEquals(Triple(1, "전송 확인 실패 · 입력칸에 내용 남음", true), result(pressed))
+        // A refused click is tapped once more, unless anything happened since.
+        fun taps(change: () -> Unit): Int {
+            chat(700, true, "hi", sent = { false })
+            val ticket = press()
+            later(100)
+            val before = gestures
+            change()
+            assertTrue(result(ticket).third)
+            return gestures - before
+        }
+        assertEquals(1, taps {})
+        assertEquals(0, taps { typeKey() })
+        assertEquals(0, taps { NodeShadow.newDraft = "other" })
+        assertEquals(0, taps { call("cancelPending") })
+    }
+
+    @Test fun aLongChatIsNotReadBeforeSending() {
+        for (scrolls in listOf(true, false)) for (focus in listOf(true, false)) {
+            val rows = node(Rect(0, 110, 411, 690), "android.widget.ScrollView").apply { isScrollable = scrolls }
+            repeat(900) { shadowOf(rows).addChild(node(Rect(0, 110 + it, 411, 130 + it), "android.widget.TextView")) }
+            chat(700, focus, "hi", rows, sent = { true })
+            remember(640)
+            NodeShadow.reads = 0
+            assertTrue(result(press()).third)
+            assertTrue("$scrolls $focus ${NodeShadow.reads}", NodeShadow.reads < 100)
+        }
+    }
+
+    @Test fun aPageThatIsStillMovingIsReadAgainBeforeTheOnlyClick() {
+        fun moving(draft: String, settle: () -> Unit): Triple<Int, String, Boolean> {
+            val field = chat(700, false, "hi")
+            remember(640)
+            // The box has its new top and its old bottom, and is not shown for now.
+            field.setBoundsInScreen(Rect(20, 700, 310, 640))
+            field.isVisibleToUser = false
+            var looks = 0
+            NodeShadow.onRefresh = {
+                if (it.className == root.className && ++looks == 3) {
+                    field.setBoundsInScreen(Rect(20, 700, 310, 760))
+                    field.isVisibleToUser = true
+                    field.text = draft
+                    settle()
+                }
+            }
+            return result(press()).also { NodeShadow.onRefresh = {} }
+        }
+        assertEquals(Triple(1, emptied, false), moving("hi") {})
+        // Another conversation, a key or another window in between.
+        assertEquals(0, moving("other") {}.first)
+        assertEquals(0, moving("hi") { typeKey() }.first)
+        assertEquals(0, moving("hi") { set("attached", false); get<AtomicLong>("session").incrementAndGet() }.first)
     }
 
     @Test fun theKeyboardStaysUpWhileAPageLeavesTheBoxOut() {

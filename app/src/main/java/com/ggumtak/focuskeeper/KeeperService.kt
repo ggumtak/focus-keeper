@@ -78,7 +78,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val ctrlKeys = CtrlTracker()
     private val inputRevision = AtomicLong()
     private val shortcutRevision = AtomicLong()
+    private val sendRevision = AtomicLong()
     private var pendingSend: ShortcutHistory.Entry? = null
+    private var pendingPressed = false
     private var options = ShortcutSettings()
     private val session = AtomicLong()
     private val screen = object : BroadcastReceiver() {
@@ -889,14 +891,15 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     private data class Command(
         val key: WindowKey, val shortcut: Shortcut, val ticket: ShortcutHistory.Entry?, val stamp: Long,
-        val inputStamp: Long, val configurationStamp: Long, val deadline: Long,
+        val inputStamp: Long, val configurationStamp: Long, val deadline: Long, val sendStamp: Long,
     )
 
     private fun queueShortcut(key: WindowKey, shortcut: Shortcut, ticket: ShortcutHistory.Entry?) {
         if (shortcut == Shortcut.SEND) typedAt = 0L // Ctrl+Enter ends the word.
         shortcutRevision.incrementAndGet()
         val command = Command(key, shortcut, ticket, session.get(), inputRevision.get(), revision.get(),
-            now() + if (shortcut == Shortcut.SEND) 2_000L else 550L)
+            now() + if (shortcut == Shortcut.SEND) 2_000L else 550L,
+            if (shortcut == Shortcut.SEND) sendRevision.incrementAndGet() else 0L)
         worker.post { protect("단축키") { execute(command) } }
     }
 
@@ -904,33 +907,41 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val key = command.key
         val sending = command.shortcut == Shortcut.SEND
         val ticket = command.ticket
-        fun report(reason: String, search: String? = null, failed: Boolean = sending) =
-            Diagnostics.history.update(ticket, reason, search, failedSend = failed)
+        // From an accepted click on only the outcome is unknown, and the rest just reads it.
+        var pressed = prior?.clickAccepted == true
+        fun report(reason: String, search: String? = null, failed: Boolean = sending) {
+            // A newer press took over before this one clicked anything, and tells how it went.
+            val replaced = prior == null && !pressed && command.sendStamp != sendRevision.get()
+            Diagnostics.history.update(ticket, reason, search, failedSend = failed && !replaced)
+        }
+        fun stopped(reason: String) = if (pressed) report(SENT_UNSEEN, failed = false) else report(reason)
         fun valid() = now() <= command.deadline && ServicePolicy.commandCurrent(
             command.configurationStamp == revision.get(), session.get() == command.stamp,
-            prior != null, !sending || command.inputStamp == inputRevision.get(),
+            prior != null, !sending || pressed || command.inputStamp == inputRevision.get(),
         )
-        if (command.configurationStamp != revision.get()) return report("화면 또는 설정 변경")
-        if (sending && pendingSend != null && ticket != pendingSend) return report("이전 전송 확인 중")
+        if (command.configurationStamp != revision.get()) return stopped("화면 또는 설정 변경")
+        if (sending && pendingSend != null && ticket != pendingSend) return report("이전 전송 확인 중", failed = false)
         if (prior != null) pendingSend = null
         try {
-            if (!valid() || !available(key)) return report("창·입력 변경 또는 시간 초과")
+            if (!valid() || !available(key)) return stopped("창·입력 변경 또는 시간 초과")
             val front = resolveWindow(packages, key, onBlocked = Diagnostics::blocked)
-                ?: return report("대상 창 확인 실패")
+                ?: return stopped("대상 창 확인 실패")
             val root = front.root
             val actions = try {
-                ChatActions(this, key, root, ::valid, { lowerLayer() }) { path -> stillForeground(key, path) }
+                ChatActions(this, key, root, ::valid, { lowerLayer() }, { gate.state == KeyboardGate.State.HELD }) { path -> stillForeground(key, path) }
             } catch (error: Exception) {
                 root.release()
                 throw error
             }
             try {
-                if (front.key != key) return report("활성 창 변경")
+                if (front.key != key) return stopped("활성 창 변경")
                 guardKeyboard()
-                if (!actions.scan(sending) || !valid() || !available(key)) return report("화면 탐색 중 변경")
+                if (!actions.scan(sending, if (pressed) prior?.field else memory[key], pressed) || !valid() || !available(key))
+                    return stopped("화면 탐색 중 변경")
                 actions.focusedField()?.let { remember(key, it) }
                 if (sending) {
-                    val result = actions.send(memory[key], prior) { session.get() == command.stamp }
+                    val result = if (prior != null && pressed) actions.outcome(prior)
+                        else actions.send(memory[key], prior) { session.get() == command.stamp }
                     val failure = prior != null && !prior.clickAccepted && prior.target.method != SendMatch.IME
                     val detail = if (prior != null && result.failed) {
                         listOfNotNull(prior.target.summary(), result.search).joinToString("\n")
@@ -938,8 +949,10 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     report(if (failure) "클릭 실패 응답 · ${result.reason}" else result.reason, detail, result.failed)
                     val next = result.pending
                     if (next != null) {
+                        pressed = next.clickAccepted
                         remember(key, next.field)
                         pendingSend = ticket
+                        pendingPressed = pressed
                         // Never keep nodes across a click. A rejected click may still have sent.
                         val followup = command.copy(deadline = now() + 1_700L)
                         worker.postDelayed({ protect("전송 확인") { execute(followup, next) } }, 500L)
@@ -959,7 +972,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 try { actions.release() } finally { root.release() }
             }
         } catch (error: Exception) {
-            report("단축키 동작 오류")
+            stopped("단축키 동작 오류")
             Diagnostics.failure("단축키", error)
             Errors.record("shortcut", error)
         } finally {
@@ -1271,7 +1284,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         worker.post {
             protect("예약 작업 취소") {
                 current = null
-                Diagnostics.history.update(pendingSend, "화면 또는 설정 변경", failedSend = true)
+                Diagnostics.history.update(pendingSend, if (pendingPressed) SENT_UNSEEN else "화면 또는 설정 변경",
+                    failedSend = !pendingPressed)
                 pendingSend = null
                 pendingVerification = null
                 memory.clear()
