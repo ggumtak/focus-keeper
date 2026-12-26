@@ -79,14 +79,16 @@ class ChatPolicyTest {
         assertNull(SendPolicy.input(fields, null, field.copy(left = 150)))
         assertNull(SendPolicy.input(listOf(field, field), null, field))
         assertNull(SendPolicy.input(listOf(field.copy(enabled = false), other), 0, other))
-        // Without the focus the keyboard went away and the box came down.
-        val down = field.copy(top = 1700, bottom = 1780)
-        val search = field.copy(top = 20, bottom = 100, search = true)
-        assertEquals(1, SendPolicy.input(listOf(search, down), null, field))
-        assertNull(SendPolicy.input(listOf(field.copy(top = 20, bottom = 100), down), null, field))
-        assertNull(SendPolicy.input(listOf(down.copy(type = "other")), null, field))
-        assertNull(SendPolicy.input(listOf(down.copy(enabled = false)), null, field))
-        assertEquals(0, SendPolicy.sentBox(listOf(down.copy(enabled = false)), field))
+        // Without the focus the keyboard went away and the box came down. Another one may look the same.
+        val used = field.copy().apply { node = 7 }
+        fun down(node: Int, id: String? = null, enabled: Boolean = true) =
+            field.copy(viewId = id, top = 1700, bottom = 1780, enabled = enabled).also { it.node = node }
+        assertEquals(1, SendPolicy.input(listOf(down(8), down(7)), null, used))
+        assertNull(SendPolicy.input(listOf(down(8)), null, used))
+        assertNull(SendPolicy.input(listOf(down(7, enabled = false)), null, used))
+        assertNull(SendPolicy.input(listOf(down(8, "id")), null, used.copy(viewId = "id").apply { node = 7 }))
+        assertEquals(0, SendPolicy.sentBox(listOf(down(7, enabled = false)), used))
+        assertEquals(0, SendPolicy.sentBox(listOf(down(8)), used))
     }
 
     @Test fun onlyTheLastLettersOfADraftMayStillChange() {

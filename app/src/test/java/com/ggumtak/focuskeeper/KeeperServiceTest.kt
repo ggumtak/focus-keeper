@@ -96,9 +96,11 @@ class KeeperServiceTest {
     private fun node(
         r: Rect, type: String, edit: Boolean = false, click: Boolean = false, focus: Boolean = false, pw: Boolean = false,
     ) = AccessibilityNodeInfo.obtain().apply {
+        ReflectionHelpers.setField(this, "mSourceNodeId", ++nodes) // Every view has a number of its own.
         setBoundsInScreen(r); className = type; packageName = app; isVisibleToUser = true; isEnabled = true
         isEditable = edit; isClickable = click; isFocused = focus; isFocusable = edit; isPassword = pw
     }
+    private var nodes = 0L
     private fun box() = node(boxRect, "android.widget.EditText", edit = true)
     private fun button(r: Rect) = node(r, "android.widget.Button", click = true)
 
@@ -345,10 +347,11 @@ class KeeperServiceTest {
 
     private val emptied = "전송 후 입력칸 비움 확인"
     private val unseen = "전송 누름 · 결과 확인 못 함"
-    private fun remember(top: Int?) {
+    private fun remember(top: Int?, box: AccessibilityNodeInfo = root.getChild(root.childCount - 2)) {
         get<MutableMap<WindowKey, Field>>("memory").apply {
             clear()
-            if (top != null) put(key, Field(null, 20, top, 310, top + 60, type = "android.widget.EditText", pkg = app))
+            if (top != null) put(key, Field(box.viewIdResourceName, 20, top, 310, top + 60, type = "android.widget.EditText", pkg = app)
+                .also { it.node = box.field().node })
         }
     }
 
@@ -368,25 +371,84 @@ class KeeperServiceTest {
         chat(700, false, "hi")
         remember(640)
         assertEquals(Triple(1, emptied, false), result(press()))
-        // Two that look alike, and one of another shape.
-        chat(700, false, "hi", node(Rect(20, 300, 310, 360), "android.widget.EditText", edit = true).apply { text = "edit" })
-        remember(640)
+        // It never goes up by itself, and another box may look just the same.
+        chat(700, false, "hi")
+        remember(720)
         assertEquals(0, result(press()).first)
         chat(700, false, "hi")
-        get<MutableMap<WindowKey, Field>>("memory")[key] = Field(null, 20, 640, 200, 700, type = "android.widget.EditText")
+        remember(640, box())
         assertEquals(0, result(press()).first)
+    }
+
+    @Test fun theComposerIsNotSentForAnEditBoxInTheChat() {
+        var saved = 0
+        fun mainSent(now: Int?, last: Int, shown: Boolean, id: String?, scrolls: Boolean, save: Boolean = false): Int {
+            val rows = node(Rect(0, 110, 411, 700), "android.widget.ScrollView").apply { isScrollable = scrolls }
+            repeat(50) { shadowOf(rows).addChild(node(Rect(0, 110 + it, 411, 130 + it), "android.widget.TextView")) }
+            val edit = node(Rect(20, now ?: 0, 310, (now ?: 0) + 60), "android.widget.EditText", edit = true)
+                .apply { text = "edit"; isVisibleToUser = shown; viewIdResourceName = id }
+            if (now != null) shadowOf(rows).addChild(edit)
+            if (save) shadowOf(rows).addChild(button(Rect(320, now!!, 380, now + 60)).apply { contentDescription = "Send" }.also {
+                shadowOf(it).setOnPerformActionListener { action, _ -> if (action == AccessibilityNodeInfo.ACTION_CLICK) saved++; true }
+            })
+            chat(700, false, "main", rows).viewIdResourceName = id
+            remember(last, edit)
+            return result(press()).first
+        }
+        for (id in listOf(null, "app:id/box")) for (scrolls in listOf(true, false)) for (last in listOf(300, 600, 640, 690)) {
+            assertEquals("gone $id $scrolls $last", 0, mainSent(null, last, false, id, scrolls))
+            for (now in listOf(last - 40, last, last + 10))
+                assertEquals("in view $id $scrolls $last", 0, mainSent(now, last, true, id, scrolls))
+            assertEquals("out of view $id $scrolls $last", 0, mainSent(last - 100, last, false, id, scrolls))
+        }
+        assertEquals(0, saved)
+        assertEquals(0, mainSent(600, 600, true, null, scrolls = true, save = true))
+        assertEquals(1, saved)
+        // Behind the message box in use it is no reason not to send.
+        val behind = node(Rect(20, 680, 310, 740), "android.widget.EditText", edit = true).apply { text = "edit" }
+        chat(700, true, "main", behind)
+        assertEquals(1, result(press()).first)
     }
 
     @Test fun anotherDraftInTheSamePlaceIsNotSent() {
         for (focus in listOf(true, false)) for (now in listOf("other", "", null)) {
             chat(700, focus, "hi there")
             remember(700)
-            NodeShadow.newDraft = now
+            // It changes right before the last look at it.
+            var looks = 0
+            NodeShadow.onRefresh = { if (it.text?.toString() == "hi there" && ++looks == 3) NodeShadow.newDraft = now }
             assertEquals("$focus $now", if (now == null) 1 else 0, result(press()).first)
+            NodeShadow.onRefresh = {}
         }
-        chat(700, true, "hi ther")
-        NodeShadow.newDraft = "hi there"
-        assertEquals(1, result(press()).first)
+        // The first look may be an old one.
+        for (old in listOf("", "h", "hi ther")) for (focus in listOf(true, false)) {
+            chat(700, focus, old)
+            remember(700)
+            NodeShadow.newDraft = "hi there"
+            assertEquals("$old $focus", 1, result(press()).first)
+            chat(700, focus, "other")
+            remember(700)
+            NodeShadow.newDraft = "hi there"
+            assertEquals("$focus", 0, result(press()).first)
+        }
+    }
+
+    @Test fun aTapIsNeverRepeatedAndItsOutcomeIsUnknownToo() {
+        fun tap(after: () -> Unit): Triple<Int, String, Boolean> {
+            chat(700, true, "hi", sent = { false })
+            val ticket = press()
+            later(400)
+            val before = gestures
+            later(200)
+            assertEquals(before + 1, gestures)
+            after()
+            return result(ticket).also { assertEquals(before + 1, gestures) }
+        }
+        assertEquals(Triple(1, unseen, false), tap { show() })
+        assertEquals(Triple(1, unseen, false), tap { call("cancelPending") })
+        assertEquals(Triple(1, unseen, false), tap { typeKey(); chat(700, true, "n") })
+        assertEquals(Triple(1, "클릭 실패 응답 · 탭 후 입력칸 비움 확인", false), tap { chat(700, true, null) })
+        assertTrue(tap {}.third)
     }
 
     @Test fun aSentMessageIsNotListedAsFailed() {
@@ -426,6 +488,17 @@ class KeeperServiceTest {
             assertEquals(if (focus && accepted && !open) 1 else 0, focused)
             result(press())
         }
+        // A login box the app opened keeps it.
+        var focused = 0
+        val login = node(Rect(20, 300, 310, 360), "android.widget.EditText", edit = true, focus = true)
+        shadowOf(chat(700, true, "hi", sent = { FocusShadow.focused = login; true })).setOnPerformActionListener { action, _ ->
+            if (action == AccessibilityNodeInfo.ACTION_FOCUS) focused++
+            true
+        }
+        gate.hold()
+        press()
+        later(50)
+        assertEquals(0, focused)
     }
 
     @Test fun aSecondPressIsNotAFailure() {

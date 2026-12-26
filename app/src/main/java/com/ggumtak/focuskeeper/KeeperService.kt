@@ -825,8 +825,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val key = command.key
         val sending = command.shortcut == Shortcut.SEND
         val ticket = command.ticket
-        // From an accepted click on only the outcome is unknown, and the rest just reads it.
-        var pressed = prior?.clickAccepted == true
+        // From an accepted click or a tap on only the outcome is unknown, and the rest just reads it.
+        var pressed = prior?.pressed == true
         fun report(reason: String, search: String? = null, failed: Boolean = sending) {
             // A newer press took over before this one clicked anything, and tells how it went.
             val replaced = prior == null && !pressed && command.sendStamp != sendRevision.get()
@@ -864,10 +864,10 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     val detail = if (prior != null && result.failed) {
                         listOfNotNull(prior.target.summary(), result.search).joinToString("\n")
                     } else result.search
-                    report(if (failure) "클릭 실패 응답 · ${result.reason}" else result.reason, detail, result.failed)
+                    report(if (failure && result.reason != SENT_UNSEEN) "클릭 실패 응답 · ${result.reason}" else result.reason, detail, result.failed)
                     val next = result.pending
                     if (next != null) {
-                        pressed = next.clickAccepted
+                        pressed = next.pressed
                         remember(key, next.field)
                         pendingSend = ticket
                         pendingPressed = pressed

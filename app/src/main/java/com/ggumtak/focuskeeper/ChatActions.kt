@@ -74,15 +74,21 @@ internal class ChatActions(
         val until = SystemClock.uptimeMillis() + 400
         while (pass(sending)) {
             // Nothing was clicked yet, so looking again is safe while no key or touch came.
-            val box = settling() ?: return true
+            settling() ?: return true
             if (SystemClock.uptimeMillis() > until) return true
-            // The draft of the first look is the one that was meant.
-            if (draftSeen == null) draftSeen = box.text ?: ""
             release()
             SystemClock.sleep(40)
             if (!root.refresh()) return false
         }
         return false
+    }
+
+    /** The draft of the first look is the one that was meant. A node from the cache may only lag
+     * behind the last letters, or it shows what was there before another conversation. */
+    private fun look(box: AccessibilityNodeInfo) {
+        val old = box.words()
+        if (!box.refresh() || draftSeen != null) return
+        draftSeen = box.words().let { if (it.startsWith(old.dropLast(1))) it else old }
     }
 
     private fun settling(): AccessibilityNodeInfo? {
@@ -101,7 +107,10 @@ internal class ChatActions(
             try {
                 if (focus != null && focus.usable() && focus.inputCandidate() && focus.isFocused &&
                     (!pressed || known?.let { SendPolicy.sentBox(listOf(focus.field()), it) } != null)
-                ) composer = focus.box().takeIf { it.valid }
+                ) {
+                    if (pressing) look(focus)
+                    composer = focus.box().takeIf { it.valid }
+                }
             } finally {
                 if (focus !== root) focus?.release()
             }
@@ -147,6 +156,9 @@ internal class ChatActions(
             complete = false
             ancestor?.incomplete = true
             return
+        }
+        if (pressing && node.isEditable) {
+            if (node.hashCode() == known?.node) look(node) else node.refresh()
         }
         val row = composer
         val bounds = if (sending) node.box() else null
@@ -307,6 +319,9 @@ internal class ChatActions(
             group = group.parent
         }
         if (control.nested && match != SendMatch.STOP) return null
+        // Beside another box it sends what is in there.
+        val own = if (SendPolicy.beside(box, input, input)) 1 else 0
+        if (match != SendMatch.STOP && inputs.count { it.isVisibleToUser && SendPolicy.beside(box, it.box(), input) } > own) return null
         return SendButton(box, !control.incomplete, true, node.isEnabled, match, node.viewIdResourceName)
     }
 
@@ -343,16 +358,17 @@ internal class ChatActions(
                 SendPolicy.imeCandidate(input.field(), screen, advertised = true, actionLabel = it.label)
         }
 
-    private fun draft(input: AccessibilityNodeInfo) = input.text?.toString().hashCode()
+    private fun AccessibilityNodeInfo.words() = if (isShowingHintText) "" else text?.toString().orEmpty()
+    private fun draft(input: AccessibilityNodeInfo) = input.words().hashCode()
 
-    /** What became of an accepted click. It only reads: a second click could send something else. */
+    /** What became of an accepted click or a tap. It only reads: a second click could send something else. */
     fun outcome(prior: SendAttempt): SendResult {
         val unseen = SendResult(SENT_UNSEEN)
         val fields = inputs.map { it.field() }
         val index = SendPolicy.sentBox(fields, prior.field) ?: return unseen
         val input = inputs[index]
         if (!input.refresh() || !key.owns(input) || !input.inputCandidate() || input.isPassword) return unseen
-        if (!nonEmpty(input)) return SendResult("전송 후 입력칸 비움 확인")
+        if (!nonEmpty(input)) return SendResult(if (prior.tapped) "탭 후 입력칸 비움 확인" else "전송 후 입력칸 비움 확인")
         // The next message may already be there, or the app clears the box only after the answer starts.
         val bounds = fields[index].bounds
         val near = buttons.mapNotNull { candidate(it, bounds) }
@@ -368,7 +384,7 @@ internal class ChatActions(
         val index = SendPolicy.input(fields, focusedIndex(), prior?.field ?: previous) ?: return skip(SendIssue.INPUT)
         val input = inputs[index]
         val field = fields[index]
-        val seen = draftSeen ?: input.text // From the start of the scan, for sameDraft below.
+        val seen = draftSeen ?: input.words() // From the start of the scan, for sameDraft below.
         if (!input.refresh() || !input.usable() || !input.inputCandidate() || input.isPassword ||
             !field.matches(input.field()) || otherTextFocus(input)
         ) return skip(SendIssue.INPUT)
@@ -378,8 +394,7 @@ internal class ChatActions(
         val bounds = field.bounds
         composer = bounds
         val hasText = nonEmpty(input)
-        if (!hasText && prior != null)
-            return SendResult(if (prior.tapped) "탭 후 입력칸 비움 확인" else "전송 후 입력칸 비움 확인")
+        if (!hasText && prior != null) return SendResult("전송 후 입력칸 비움 확인")
         if (!sameSession() || (prior != null && !prior.field.matches(field))) return skip(SendIssue.CHANGED)
 
         val candidates = buttons.mapNotNull { control -> candidate(control, bounds)?.let { control to it } }
@@ -430,7 +445,7 @@ internal class ChatActions(
         ) return skip(SendIssue.CHANGED, search)
         if (!nonEmpty(input)) return SendResult(if (prior == null) "입력칸 비어 있음" else "입력칸 비움 확인", search)
         // The app may have opened another conversation in this very place.
-        if (!SendPolicy.sameDraft(seen, input.text)) return skip(SendIssue.CHANGED, search)
+        if (!SendPolicy.sameDraft(seen, input.words())) return skip(SendIssue.CHANGED, search)
         if (prior != null) {
             if (x !in 1 until screen.right - 1 || y !in 1 until screen.bottom - 1)
                 return skip(SendIssue.CHANGED, search)
@@ -450,7 +465,8 @@ internal class ChatActions(
         } else target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         // This kind of click also moves the focus to the button, and the next letters would go there.
         // An open on-screen keyboard is on its way down now, and this would bring it back.
-        if (accepted && focused && target !== input && keyboardHeld()) input.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        // A box the app just opened, such as a login, keeps the focus.
+        if (accepted && focused && target !== input && keyboardHeld() && !otherTextFocus(input)) input.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         return SendResult(if (accepted) "전송 확인 중" else "클릭 실패 · 입력칸 확인 중",
             search, SendAttempt(field, picked, accepted, draft = draft))
     }

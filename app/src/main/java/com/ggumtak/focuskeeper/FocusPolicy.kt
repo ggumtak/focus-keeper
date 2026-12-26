@@ -18,6 +18,9 @@ internal data class Field(
     val search: Boolean = false,
     val pkg: String? = null,
 ) {
+    /** Which box of the window this is, wherever it moves. Not compared, and zero if not known. */
+    var node = 0
+
     val width get() = right - left
     val kind get() = SendDiagnostics.className(type).substringAfterLast('.')
 
