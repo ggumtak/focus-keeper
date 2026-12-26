@@ -909,6 +909,31 @@ class KeeperServiceTest {
         assertFalse(layer.placed)
     }
 
+    /** After a scroll the page still tells the place the box had before the thin bar opened. */
+    @Test fun aBoxThatThePageShowsLateIsLookedForOnceMore() {
+        fun late() = node(Rect(20, 500, 380, 560), "android.widget.EditText", edit = true, focus = true)
+        for (then in listOf("here", "elsewhere", "button", "typed", "pen")) {
+            show(late())
+            set("messageBox", key to Field(null, 20, 700, 380, 760))
+            val before = gestures
+            call("touched", BoxTouch(200f, 730f, 200f, 730f, 60, false, then != "pen"))
+            later(100)
+            assertEquals(before + 1, gestures)
+            assertEquals(KeyboardGate.State.HELD, gate.state)
+            val box = node(boxRect, "android.widget.EditText", edit = true, focus = true)
+            when (then) {
+                "elsewhere" -> show(late())
+                "button" -> show(box, button(Rect(180, 710, 220, 750)))
+                else -> show(box)
+            }
+            if (then == "typed") waited(down(KeyEvent.KEYCODE_A))
+            gestureOver()
+            later(1_000)
+            assertEquals(then, if (then == "here") KeyboardGate.State.OPEN else KeyboardGate.State.HELD, gate.state)
+            if (then == "here") call("lowerKeyboard")
+        }
+    }
+
     @Test fun aKeyboardThatWasNotToldYetGoesAgainWithEveryKeyboardApp() {
         val gboard = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME"
         for (ime in listOf(gboard, "com.other/.Keyboard")) for (wait in listOf(3_000L, 13_000L)) {

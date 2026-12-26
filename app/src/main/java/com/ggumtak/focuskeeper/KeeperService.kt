@@ -51,6 +51,7 @@ private const val FOLLOW = 200L
 private const val POINTER_REST = 3_000L
 /** Android tells hidden apps of a changed setting only after 10 s. */
 private const val NEWS_WAIT = 12_000L
+private const val PAGE_WAIT = 150L // A web page tells where its box is only a little after it moved.
 private const val BEGUN = 60L // By then the app has the first part of a repeated touch.
 
 /** Older versions cannot raise the keyboard beside a physical one. */
@@ -762,14 +763,18 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
      * or over the box. A web page may leave the box out for a moment while it updates, and then the
      * last known place counts, but there is no node to use. The last value given to [use] is false
      * if part of the window is unread, so that something else might still be there. */
+    private var nothingFound = false
     private fun boxAt(key: WindowKey, x: Int, y: Int, use: (AccessibilityNodeInfo, Field, Boolean) -> Unit): Boolean {
+        nothingFound = false
         val front = resolveWindow(packages, key, BoxBounds(x, y, x + 1, y + 1)) ?: return false
         val end = now() + 500
         val scan = InputScan(AndroidTree(front.key), front.root, point = x to y) { now() < end }
         try {
             if (front.key != key || !front.pathClear) return false
             scan.run()
-            val top = scan.topmost() ?: return !scan.complete && !scan.textFocused &&
+            val top = scan.topmost()
+            nothingFound = top == null
+            if (top == null) return !scan.complete && !scan.textFocused &&
                 messageBox?.let { it.first == key && it.second.at(x, y) } == true
             if (!scan.isBox(top) || top.search || top.password) return false
             use(scan.node(top), top, scan.complete)
@@ -791,7 +796,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val rest = layerRest
         lowerLayer(LAYER_WAIT + 500L)
         val app = frontApp()
-        val onBox = touch.finger && !touch.moved && key != null && gate.state == KeyboardGate.State.HELD &&
+        nothingFound = false
+        fun onBoxNow() = touch.finger && !touch.moved && key != null && gate.state == KeyboardGate.State.HELD &&
             available(key) && try {
                 boxAt(key, touch.x.toInt(), touch.y.toInt()) { _, field, _ -> aim(key, field) }
             } catch (error: Exception) {
@@ -799,6 +805,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 Errors.record("touch", error)
                 false
             }
+        var onBox = onBoxNow()
+        // The box was just here, or the layer would not have had this touch, and nothing else is.
+        val lookAgain = !onBox && nothingFound
         if (onBox) focusMoved = -1_000L
         val from = messageBox?.second?.bounds
         val time = if (touch.long || touch.moved) touch.duration.coerceAtMost(3_000L) else 40L
@@ -832,6 +841,17 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (passed) return
             passed = true
             pass.over()
+            if (lookAgain) {
+                worker.postDelayed({
+                    guarded {
+                        readAfresh()
+                        onBox = !pass.typed && stamp == revision.get() && onBoxNow()
+                        if (onBox) Diagnostics.touched(true)
+                        raise()
+                    }
+                }, PAGE_WAIT)
+                return
+            }
             if (!onBox) return watchAgain()
             cycle.typing()
             worker.postDelayed(::raise, if (keysCanWait) QUIET else 0L)
