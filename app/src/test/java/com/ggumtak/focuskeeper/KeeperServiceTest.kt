@@ -962,6 +962,31 @@ class KeeperServiceTest {
         }
     }
 
+    @Test fun theLayerStaysWhileALongPageIsOnlyPartlyRead() {
+        // The last ones are read first, and the box comes after more than one look reads.
+        for ((rows, hidden, stays) in listOf(Triple(1_600, false, true), Triple(1_600, true, false), Triple(10, false, false))) {
+            show(node(boxRect, "android.widget.EditText", edit = true, focus = true))
+            val field = root.getChild(0)
+            FocusShadow.focused = field
+            call("refreshBox", key)
+            call("placeLayer", key)
+            assertTrue(layer.placed)
+            val left = Array(rows) { node(Rect(0, 100, 411, 120), "android.widget.TextView") }
+            if (rows > 1_000) show(field, *left) else show(*left)
+            NodeShadow.onRefresh = { if (it.isEditable) { it.isFocused = false; it.isVisibleToUser = !hidden } }
+            set("typedAt", -60_000L)
+            get<FocusCycle>("cycle").apply {
+                reset(key)
+                event(key, Change.CONTENT, SystemClock.uptimeMillis() - 5_000)
+            }
+            Diagnostics.attempts.count(Long.MAX_VALUE)
+            call("inspect", key, get<AtomicLong>("revision").get())
+            NodeShadow.onRefresh = {}
+            assertEquals("$rows $hidden", stays, layer.placed)
+            assertEquals("$rows $hidden", stays, get<Any?>("messageBox") != null)
+        }
+    }
+
     @Test fun aScrollMakesTheServiceFollowTheBox() {
         for (state in listOf(KeyboardGate.State.HELD, KeyboardGate.State.OPEN)) {
             show(box())

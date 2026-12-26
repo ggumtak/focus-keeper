@@ -769,6 +769,13 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         messageBox = key to field
     }
 
+    /** Asks the box itself, for a look that did not get as far as the box. */
+    private fun boxRemains(key: WindowKey): Boolean {
+        val (owner, field) = messageBox ?: return false
+        val box = lastBox?.takeIf { it.hashCode() == field.node } ?: return false
+        return owner == key && key.owns(box) && box.refresh() && box.isVisibleToUser && box.inputCandidate()
+    }
+
     /** True if a touch at this point reaches the message box, not another window or a button inside
      * or over the box. A web page may leave the box out for a moment while it updates, and then the
      * last known place counts, but there is no node to use. The last value given to [use] is false
@@ -1265,13 +1272,18 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             val choice = FocusPolicy.choose(scan.fields, previous, front.width, screenBounds().height)
             Diagnostics.scanned(scan.report(key.app, previous, choice))
             if (choice == null) {
-                messageBox = null
-                removeLayer()
+                // A long page is not read to its end, where the box is, and a touch may come right now.
+                if (scan.complete || !boxRemains(key)) {
+                    messageBox = null
+                    removeLayer()
+                }
                 if (scan.complete && scan.fields.isEmpty() && memory[key] == null) cycle.blank(now())
                 return waitForInput(scan.missingReason(), true)
             }
             aim(key, choice.field)
             val node = scan.node(choice.field)
+            lastBox?.release()
+            lastBox = AccessibilityNodeInfo.obtain(node)
             val field = node.field()
             if (!node.stillInput(key, field)) return waitForInput("입력칸 변경 중", true)
             if (node.isFocused) return foundFocus(key, node.field())
