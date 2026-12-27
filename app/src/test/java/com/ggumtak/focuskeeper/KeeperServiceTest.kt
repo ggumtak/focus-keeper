@@ -1117,15 +1117,22 @@ class KeeperServiceTest {
 
     /** The app may hide the keyboard right after sending, before the keyboard app hears of the change. */
     @Test fun aKeyboardHiddenTooSoonIsWatchedUntilItIsKnownToHaveHeard() {
-        fun look(keyboard: Int) { screen(keyboard); set("typedAt", -60_000L); call("follow"); later(200) }
+        fun look(keyboard: Int) { screen(keyboard); set("typedAt", -60_000L); call("follow"); later(1_000) }
+        var clicked = 0
         fun lowered(ime: String) {
-            show(box())
+            clicked = 0
+            val field = node(boxRect, "android.widget.EditText", edit = true, focus = true)
+            shadowOf(field).setOnPerformActionListener { action, _ -> if (action == AccessibilityNodeInfo.ACTION_CLICK) clicked++; true }
+            show(field)
+            FocusShadow.focused = field
+            set("messageBox", key to field.field())
             Settings.Secure.putString(service.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD, ime)
             worker().removeCallbacksAndMessages(null)
             gate.hold()
             set("typedAt", -60_000L)
             assertEquals(true, call("raiseKeyboard"))
             screen(900)
+            set("boxBottom", 460) // As high as the keyboard had pushed it.
             call("lowerKeyboard")
             assertFalse(get<Boolean>("mayReturn")) // It is still on its way down.
             look(900)
@@ -1136,6 +1143,8 @@ class KeeperServiceTest {
             val before = ModeShadow.changes
             look(0)
             assertEquals(before, ModeShadow.changes)
+            // Gboard would open at the next key, so it is asked for now.
+            assertEquals(ime == gboard, clicked > 0)
             look(900) // It had not heard, and came up again.
             assertEquals(ime, before + 2, ModeShadow.changes)
             look(900) // Only once.
