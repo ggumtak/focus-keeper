@@ -95,6 +95,8 @@ internal data class SendAttempt(
     val field: Field, val target: SendTarget, val clickAccepted: Boolean, val tapped: Boolean = false,
     /** Only tells an untouched draft from a later one. Never the text itself. */
     val draft: Int = 0,
+    /** The button took the focus, and this app gave it back to the box at once. */
+    val refocused: Boolean = false,
 ) {
     /** Something was pressed and may have been sent, so it is never pressed again. */
     val pressed get() = clickAccepted || tapped
