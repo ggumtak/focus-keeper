@@ -642,7 +642,8 @@ class KeeperServiceTest {
 
     /** Hidden keyboard apps hear of the change late, so it is made while the keyboard is still there. */
     @Test fun aSentMessageTakesTheKeyboardDownAtOnce() {
-        fun state(accepted: Boolean, up: Boolean = true, typed: Boolean = false): KeyboardGate.State {
+        fun state(accepted: Boolean, up: Boolean = true, typed: Boolean = false, drops: Boolean = true): KeyboardGate.State {
+            if (::service.isInitialized) get<MutableSet<String>>("dropsFocus").run { clear(); if (drops) add(app) }
             chat(700, true, "hi", sent = { if (typed) set("typedAt", SystemClock.uptimeMillis()); accepted })
             if (up) screen(keyboard = 900)
             remember(700)
@@ -653,6 +654,10 @@ class KeeperServiceTest {
             assertEquals("$accepted $up $typed " + Diagnostics.history.snapshot().first { it.id == ticket.id }.outcome, 1, clicks)
             return gate.state.also { worker().removeCallbacksAndMessages(null); set("pendingSend", null); call("lowerKeyboard"); clicks = 0 }
         }
+        show(box())
+        assertEquals(KeyboardGate.State.HELD, state(true))
+        // The box keeps the focus there, so the next letters may come at once.
+        assertEquals(KeyboardGate.State.OPEN, state(true, drops = false))
         assertEquals(KeyboardGate.State.HELD, state(true))
         assertFalse(get<Boolean>("untold"))
         // A tap may follow, and the button must stay where it is.
@@ -662,8 +667,20 @@ class KeeperServiceTest {
         assertEquals(KeyboardGate.State.OPEN, state(true, up = false))
     }
 
+    @Test fun whatAnAppDoesWithTheFocusAfterSendingIsLearned() {
+        for (drops in listOf(true, false, true)) {
+            chat(700, true, "hi", sent = { chat(700, !drops, null); true })
+            remember(700)
+            gate.hold()
+            assertEquals(1, result(press()).first)
+            assertEquals(drops, app in get<MutableSet<String>>("dropsFocus"))
+        }
+    }
+
     @Test fun aFingerDuringTheSendCheckKeepsTheKeyboard() {
+        show(box())
         for (finger in listOf(true, false)) {
+            get<MutableSet<String>>("dropsFocus") += app
             chat(700, true, "hi", sent = { true })
             screen(keyboard = 900)
             remember(700)

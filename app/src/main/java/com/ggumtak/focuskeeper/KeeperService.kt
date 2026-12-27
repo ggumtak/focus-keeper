@@ -1058,10 +1058,12 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     } else result.search
                     report(if (failure && result.reason != SENT_UNSEEN) "클릭 실패 응답 · ${result.reason}" else result.reason, detail, result.failed)
                     val next = result.pending
-                    // While the keyboard is still there, its app hears of the change at once. Many apps take
-                    // the focus away after sending, and it would come up again when the box gets it back.
+                    if (prior?.pressed == true) learnSend(key)
+                    // While the keyboard is still there, its app hears of the change at once. Where the box
+                    // loses the focus, the keyboard would come up again once the box gets it back. Elsewhere
+                    // the next letters may come right now, and the change would be in their way.
                     // A tap may not have reached the button yet, which moves with the keyboard.
-                    if (next?.clickAccepted == true && prior?.pressed != true && showing())
+                    if (key.app in dropsFocus && next?.clickAccepted == true && prior?.pressed != true && showing())
                         protect("화면 키보드") { lowerSent() }
                     if (next != null) {
                         pressed = next.pressed
@@ -1094,6 +1096,17 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             // Sent from the physical keyboard, so the on-screen one is no longer needed, unless a finger asked for it since.
             if (prior != null && pendingSend == null && raisedAt <= command.time) protect("화면 키보드") { lowerSent() }
         }
+    }
+
+    // The apps whose box lost the focus the last time a message was sent.
+    private val dropsFocus = mutableSetOf<String>()
+
+    /** Half a second after sending, before this app gives the focus back. */
+    private fun learnSend(key: WindowKey) {
+        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val kept = node != null && key.owns(node) && node.refresh() && node.isFocused && node.inputCandidate()
+        node?.release()
+        if (kept) dropsFocus -= key.app else dropsFocus += key.app
     }
 
     private fun selected(key: WindowKey) = key.app in packages
