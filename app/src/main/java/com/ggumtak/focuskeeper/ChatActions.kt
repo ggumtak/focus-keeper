@@ -520,10 +520,10 @@ internal class ChatActions(
         // This kind of click also moves the focus to the button, and the next letters would go there.
         // An open on-screen keyboard is on its way down now, and this would bring it back.
         // A box the app just opened, such as a login, keeps the focus. Older versions cannot tell so soon.
-        if (accepted && focused && target !== input && keyboardHeld() && tookFocus(target, input))
-            input.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val taken = accepted && focused && target !== input && keyboardHeld() && tookFocus(target, input)
+        if (taken) input.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         return SendResult(if (accepted) "전송 확인 중" else "클릭 실패 · 입력칸 확인 중",
-            search, SendAttempt(field, picked, accepted, draft = draft))
+            search, SendAttempt(field, picked, accepted, draft = draft, refocused = taken))
     }
 
     /** A web page shows a moment late where the focus went, so only the button itself counts. */

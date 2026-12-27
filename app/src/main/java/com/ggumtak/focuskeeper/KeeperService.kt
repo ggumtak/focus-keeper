@@ -711,7 +711,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         } else if (height < fullHeight()) {
             unsure = false
             mayReturn = false
-        } else if (now() - loweredAt > CLOSING) mayReturn = true
+        } else if (now() - loweredAt in CLOSING..NEWS_WAIT) mayReturn = true // Later on the user opened it.
     }
 
     /** Android tells a keyboard app of the change at once while it is on screen, but up to 10 s later
@@ -1058,7 +1058,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     } else result.search
                     report(if (failure && result.reason != SENT_UNSEEN) "클릭 실패 응답 · ${result.reason}" else result.reason, detail, result.failed)
                     val next = result.pending
-                    if (prior?.pressed == true) learnSend(key)
+                    if (prior?.pressed == true) learnSend(key, prior.refocused)
                     // While the keyboard is still there, its app hears of the change at once. Where the box
                     // loses the focus, the keyboard would come up again once the box gets it back. Elsewhere
                     // the next letters may come right now, and the change would be in their way.
@@ -1102,11 +1102,11 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val dropsFocus = mutableSetOf<String>()
 
     /** Half a second after sending, before this app gives the focus back. */
-    private fun learnSend(key: WindowKey) {
+    private fun learnSend(key: WindowKey, refocused: Boolean) {
         val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val kept = node != null && key.owns(node) && node.refresh() && node.isFocused && node.inputCandidate()
         node?.release()
-        if (kept) dropsFocus -= key.app else dropsFocus += key.app
+        if (kept && !refocused) dropsFocus -= key.app else dropsFocus += key.app
     }
 
     private fun selected(key: WindowKey) = key.app in packages

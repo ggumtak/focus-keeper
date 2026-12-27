@@ -675,6 +675,13 @@ class KeeperServiceTest {
             assertEquals(1, result(press()).first)
             assertEquals(drops, app in get<MutableSet<String>>("dropsFocus"))
         }
+        // This app gave the focus back itself.
+        show(box())
+        FocusShadow.focused = node(boxRect, "android.widget.EditText", edit = true, focus = true)
+        for (refocused in listOf(false, true)) {
+            call("learnSend", key, refocused)
+            assertEquals(refocused, app in get<MutableSet<String>>("dropsFocus"))
+        }
     }
 
     @Test fun aFingerDuringTheSendCheckKeepsTheKeyboard() {
@@ -1162,6 +1169,15 @@ class KeeperServiceTest {
         assertEquals(back + 2, ModeShadow.changes)
         look(900) // Only once.
         assertEquals(back + 2, ModeShadow.changes)
+        // The chat was left meanwhile, and the user opened it from the bar right after coming back.
+        lowered(gboard)
+        val left = ModeShadow.changes
+        gate.free()
+        worker().removeCallbacksAndMessages(null) // Nothing looks at the chat meanwhile.
+        later(20_000)
+        gate.hold()
+        look(900)
+        assertEquals(left, ModeShadow.changes)
         for (ime in listOf(gboard, "com.other/.Keyboard")) {
             lowered(ime)
             val before = ModeShadow.changes
