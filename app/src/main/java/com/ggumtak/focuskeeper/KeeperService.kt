@@ -51,9 +51,6 @@ private const val FOLLOW = 200L
 private const val POINTER_REST = 3_000L
 /** Since version 11 Android tells hidden apps of a changed setting only after 10 s. */
 private const val NEWS_WAIT = 12_000L
-/** How often and how long to look for a keyboard that comes up again by itself. */
-private const val RETURN_LOOK = 60L
-private const val RETURN_WAIT = 1_500L
 private const val BEGUN = 60L // By then the app has the first part of a repeated touch.
 
 /** Older versions cannot raise the keyboard beside a physical one. */
@@ -137,6 +134,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var followUntil = 0L
     // The keyboard app was hidden when it was told to stay down, so it may come back once.
     private var mayReturn = false
+    // It was on screen then, but the app may have hidden it before it heard of that.
+    private var unsure = false
     // How far up the raised keyboard pushed the message box.
     private var boxBottom = Int.MAX_VALUE
     private var seenWindows: List<WindowMark>? = null
@@ -523,6 +522,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 return@protect releaseKeyboard()
             closeIfDone()
             if (sent) lowerSent()
+            checkTold()
             settleReturn()
             if (gate.state == KeyboardGate.State.HELD &&
                 (keyboardShownByAndroid() != false || accessibility.isTouchExplorationEnabled)
@@ -615,6 +615,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             return false
         }
         mayReturn = false
+        unsure = false
         boxBottom = Int.MAX_VALUE
         sent = false
         lostAt = 0L
@@ -627,7 +628,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (gate.state != KeyboardGate.State.OPEN) return
         gate.hold()
         sent = false
-        mayReturn = !showing() && (Build.VERSION.SDK_INT >= 30 || usesGboard())
+        val up = showing()
+        mayReturn = !up && (Build.VERSION.SDK_INT >= 30 || usesGboard())
+        unsure = up && Build.VERSION.SDK_INT >= 30
         if (softKeyboardController.showMode == SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         updatePrefs.edit().remove(RAISED).apply()
@@ -674,7 +677,6 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (boxBottom != Int.MAX_VALUE && field.bottom - boxBottom >= fullHeight()) came = down + 1
             if (came == 2) {
                 node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                if (untold) askedToReturn(50L)
                 return
             }
         } finally {
@@ -686,7 +688,19 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var untold = false
     private val settled = Runnable {
         untold = false
-        if (!usesGboard()) mayReturn = false
+        if (unsure || !usesGboard()) mayReturn = false
+        unsure = false
+    }
+
+    /** Only a keyboard app that heard of the change shows its small form. */
+    private fun checkTold() {
+        if (!unsure || gate.state != KeyboardGate.State.HELD) return
+        val height = keyboardHeight()
+        if (height == 0) mayReturn = true
+        else if (height < fullHeight()) {
+            unsure = false
+            mayReturn = false
+        }
     }
 
     /** Android tells a keyboard app of the change at once while it is on screen, but up to 10 s later
@@ -700,25 +714,12 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         }
     }
 
-    /** The box got the focus back, and the page asks for the keyboard [delay] ms from now. */
-    private fun askedToReturn(delay: Long) {
-        worker.postDelayed(::tellAgain, delay)
-        worker.postDelayed({ lookForReturn(now() + RETURN_WAIT) }, delay + RETURN_LOOK)
-    }
-
-    /** Looks often, as every look too late leaves the keyboard on screen for that long. */
-    private fun lookForReturn(end: Long): Unit = protect("화면 키보드") {
-        if (!mayReturn || gate.state != KeyboardGate.State.HELD) return@protect
-        readAfresh()
-        settleReturn()
-        if (now() < end) worker.postDelayed({ lookForReturn(end) }, RETURN_LOOK)
-    }
-
     /** It came up fully all the same. Only once, as the user may also open it from its own bar. */
     private fun settleReturn() {
         if (!mayReturn || gate.state != KeyboardGate.State.HELD || typing() || !showing()) return
         tellAgain()
         mayReturn = false
+        unsure = false
         follow()
     }
 
@@ -1367,9 +1368,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 }
                 if (untold) {
                     // The page has asked for the keyboard by then. A tap takes 120 ms itself.
-                    askedToReturn(if (action == Action.TAP) 170L else 50L)
-                    follow()
+                    worker.postDelayed(::tellAgain, if (action == Action.TAP) 170L else 50L)
                 }
+                if (untold || mayReturn) follow()
                 // Check both the node and the actual input focus. The next pass also
                 // verifies asynchronous transitions before advancing the ladder.
                 if (node.refresh() && node.isFocused && node.inputCandidate()) {
@@ -1422,7 +1423,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 messageBox = null
                 lastBox?.release()
                 lastBox = null
-                if (untold) worker.postDelayed(settled, NEWS_WAIT)
+                if (untold || unsure) worker.postDelayed(settled, NEWS_WAIT)
                 releaseKeyboard()
                 cycle.reset()
             }

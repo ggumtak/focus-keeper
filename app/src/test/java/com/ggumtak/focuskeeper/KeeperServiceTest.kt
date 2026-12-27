@@ -640,6 +640,28 @@ class KeeperServiceTest {
         assertEquals(Triple(0, "단축키 동작 오류", true), result(ticket))
     }
 
+    /** Hidden keyboard apps hear of the change late, so it is made while the keyboard is still there. */
+    @Test fun aSentMessageTakesTheKeyboardDownAtOnce() {
+        fun state(accepted: Boolean, up: Boolean = true, typed: Boolean = false): KeyboardGate.State {
+            chat(700, true, "hi", sent = { if (typed) set("typedAt", SystemClock.uptimeMillis()); accepted })
+            if (up) screen(keyboard = 900)
+            remember(700)
+            gate.hold()
+            assertEquals(true, call("raiseKeyboard"))
+            val ticket = press()
+            later(50)
+            assertEquals("$accepted $up $typed " + Diagnostics.history.snapshot().first { it.id == ticket.id }.outcome, 1, clicks)
+            return gate.state.also { worker().removeCallbacksAndMessages(null); set("pendingSend", null); call("lowerKeyboard"); clicks = 0 }
+        }
+        assertEquals(KeyboardGate.State.HELD, state(true))
+        assertFalse(get<Boolean>("untold"))
+        // A tap may follow, and the button must stay where it is.
+        assertEquals(KeyboardGate.State.OPEN, state(false))
+        // The next message is being typed already, and the change would garble it.
+        assertEquals(KeyboardGate.State.OPEN, state(true, typed = true))
+        assertEquals(KeyboardGate.State.OPEN, state(true, up = false))
+    }
+
     @Test fun theBoxKeepsTheFocusForTheNextLetters() {
         for (focus in listOf(true, false)) for (accepted in listOf(true, false)) for (open in listOf(false, true)) for (shown in listOf(true, false)) {
             var focused = 0
@@ -1044,6 +1066,59 @@ class KeeperServiceTest {
         for (reset in listOf(false, true)) {
             assertEquals("$reset", 1, repeats(3_000, reset = reset))
             assertEquals("$reset", 0, repeats(13_000, reset = reset))
+        }
+    }
+
+    private fun screen(keyboard: Int) {
+        val rest = FocusShadow.shown
+        val size = service.screenBounds()
+        FocusShadow.shown = { rest().filter { it.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD } + listOfNotNull(if (keyboard > 0) window(8, AccessibilityWindowInfo.TYPE_INPUT_METHOD,
+            Rect(0, size.height - keyboard, size.width, size.height), 3, null, false) else null) }
+    }
+
+    /** The app may hide the keyboard right after sending, before the keyboard app hears of the change. */
+    @Test fun aKeyboardHiddenTooSoonIsWatchedUntilItIsKnownToHaveHeard() {
+        fun look(keyboard: Int) { screen(keyboard); set("typedAt", -60_000L); call("follow"); later(200) }
+        fun lowered(ime: String) {
+            show(box())
+            Settings.Secure.putString(service.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD, ime)
+            worker().removeCallbacksAndMessages(null)
+            gate.hold()
+            set("typedAt", -60_000L)
+            assertEquals(true, call("raiseKeyboard"))
+            screen(900)
+            call("lowerKeyboard")
+            assertFalse(get<Boolean>("mayReturn")) // It is still on its way down.
+            look(900)
+            assertFalse(get<Boolean>("mayReturn"))
+        }
+        for (ime in listOf(gboard, "com.other/.Keyboard")) {
+            lowered(ime)
+            val before = ModeShadow.changes
+            look(0)
+            assertEquals(before, ModeShadow.changes)
+            look(900) // It had not heard, and came up again.
+            assertEquals(ime, before + 2, ModeShadow.changes)
+            look(900) // Only once.
+            assertEquals(ime, before + 2, ModeShadow.changes)
+
+            for (gone in listOf(true, false)) {
+                lowered(ime)
+                if (gone) look(0)
+                look(60) // The bar, so it has heard. Whoever opens it from there wants it.
+                val told = ModeShadow.changes
+                look(900)
+                assertEquals("$ime $gone", told, ModeShadow.changes)
+            }
+
+            for (reset in listOf(false, true)) {
+                lowered(ime)
+                look(0)
+                if (reset) { call("cancelPending"); later(1); gate.hold() }
+                later(12_000) // Android has told it by now.
+                assertFalse("$ime $reset", get<Boolean>("mayReturn"))
+                assertFalse("$ime $reset", get<Boolean>("unsure"))
+            }
         }
     }
 
