@@ -684,7 +684,7 @@ class KeeperServiceTest {
     }
 
     @Test fun theCheckAfterLoweringDoesNotPutOffOneThatIsDue() {
-        for (due in listOf(true, false)) {
+        for (due in listOf(0L, 1_500L, null)) {
             show(box())
             worker().removeCallbacksAndMessages(null)
             val cycle = get<FocusCycle>("cycle")
@@ -694,10 +694,10 @@ class KeeperServiceTest {
             cycle.pause()
             later(690)
             cycle.pause()
-            if (due) cycle.run { reset(key); event(key, Change.CONTENT, SystemClock.uptimeMillis()) }
+            if (due != null) cycle.run { reset(key); ReflectionHelpers.setField(this, "due", SystemClock.uptimeMillis() + 200 + due) }
             val before = cycle.due
             later(20)
-            assertEquals(due, cycle.due == before)
+            assertEquals("$due", due == 0L, cycle.due == before)
         }
     }
 
@@ -1138,6 +1138,13 @@ class KeeperServiceTest {
             look(900)
             assertFalse(get<Boolean>("mayReturn"))
         }
+        // It was gone and back between two looks.
+        lowered(gboard)
+        val back = ModeShadow.changes
+        look(900)
+        assertEquals(back + 2, ModeShadow.changes)
+        look(900) // Only once.
+        assertEquals(back + 2, ModeShadow.changes)
         for (ime in listOf(gboard, "com.other/.Keyboard")) {
             lowered(ime)
             val before = ModeShadow.changes

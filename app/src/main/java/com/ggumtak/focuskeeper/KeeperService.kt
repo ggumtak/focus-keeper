@@ -51,6 +51,7 @@ private const val FOLLOW = 200L
 private const val POINTER_REST = 3_000L
 /** Since version 11 Android tells hidden apps of a changed setting only after 10 s. */
 private const val NEWS_WAIT = 12_000L
+private const val CLOSING = 1_200L // By then a keyboard that was told to go is gone, even on a slow phone.
 private const val BEGUN = 60L // By then the app has the first part of a repeated touch.
 
 /** Older versions cannot raise the keyboard beside a physical one. */
@@ -137,6 +138,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     // It was on screen then, but the app may have hidden it before it heard of that.
     private var unsure = false
     private var raisedAt = 0L
+    private var loweredAt = 0L
     // How far up the raised keyboard pushed the message box.
     private var boxBottom = Int.MAX_VALUE
     private var seenWindows: List<WindowMark>? = null
@@ -632,6 +634,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         sent = false
         val up = showing()
         mayReturn = !up && (Build.VERSION.SDK_INT >= 30 || usesGboard())
+        loweredAt = now()
         unsure = up && (Build.VERSION.SDK_INT >= 30 || usesGboard())
         if (softKeyboardController.showMode == SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
@@ -641,8 +644,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         worker.postDelayed(settled, NEWS_WAIT)
         if (mayReturn && usesGboard()) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
         follow()
-        // The page changes size, which may drop the focus. A check that is due already would only move back.
-        worker.postDelayed({ if (cycle.due == null) wakeForeground() }, 700L)
+        // The page changes size, which may drop the focus. A check that is due soon would only move back.
+        worker.postDelayed({ if (cycle.due.let { it == null || it > now() + 400 }) wakeForeground() }, 700L)
     }
 
     /** Changing the mode restarts the keyboard app, which garbles a syllable being typed. */
@@ -697,7 +700,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         }
     }
 
-    /** Only a keyboard app that heard of the change shows its small form. */
+    /** Only a keyboard app that heard of the change shows its small form. The app may also hide it and
+     * bring it back between two looks, so one that has not gone after a while did not hear either. */
     private fun checkTold() {
         if (!unsure || gate.state != KeyboardGate.State.HELD) return
         val height = keyboardHeight()
@@ -707,7 +711,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         } else if (height < fullHeight()) {
             unsure = false
             mayReturn = false
-        }
+        } else if (now() - loweredAt > CLOSING) mayReturn = true
     }
 
     /** Android tells a keyboard app of the change at once while it is on screen, but up to 10 s later
