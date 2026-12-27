@@ -662,6 +662,45 @@ class KeeperServiceTest {
         assertEquals(KeyboardGate.State.OPEN, state(true, up = false))
     }
 
+    @Test fun aFingerDuringTheSendCheckKeepsTheKeyboard() {
+        for (finger in listOf(true, false)) {
+            chat(700, true, "hi", sent = { true })
+            screen(keyboard = 900)
+            remember(700)
+            gate.hold()
+            assertEquals(true, call("raiseKeyboard"))
+            press()
+            later(300)
+            assertEquals(KeyboardGate.State.HELD, gate.state)
+            if (finger) assertEquals(true, call("raiseKeyboard")) else gate.open(0L)
+            screen(keyboard = 900)
+            later(300)
+            assertEquals(if (finger) KeyboardGate.State.OPEN else KeyboardGate.State.HELD, gate.state)
+            worker().removeCallbacksAndMessages(null)
+            set("pendingSend", null)
+            call("lowerKeyboard")
+        }
+        clicks = 0
+    }
+
+    @Test fun theCheckAfterLoweringDoesNotPutOffOneThatIsDue() {
+        for (due in listOf(true, false)) {
+            show(box())
+            worker().removeCallbacksAndMessages(null)
+            val cycle = get<FocusCycle>("cycle")
+            gate.hold()
+            assertEquals(true, call("raiseKeyboard"))
+            call("lowerKeyboard")
+            cycle.pause()
+            later(690)
+            cycle.pause()
+            if (due) cycle.run { reset(key); event(key, Change.CONTENT, SystemClock.uptimeMillis()) }
+            val before = cycle.due
+            later(20)
+            assertEquals(due, cycle.due == before)
+        }
+    }
+
     @Test fun theBoxKeepsTheFocusForTheNextLetters() {
         for (focus in listOf(true, false)) for (accepted in listOf(true, false)) for (open in listOf(false, true)) for (shown in listOf(true, false)) {
             var focused = 0
@@ -1115,9 +1154,9 @@ class KeeperServiceTest {
                 lowered(ime)
                 look(0)
                 if (reset) { call("cancelPending"); later(1); gate.hold() }
-                later(12_000) // Android has told it by now.
-                assertFalse("$ime $reset", get<Boolean>("mayReturn"))
-                assertFalse("$ime $reset", get<Boolean>("unsure"))
+                later(12_000) // Android has told it by now, but a hidden Gboard still comes up at the next key.
+                assertEquals("$ime $reset", ime == gboard, get<Boolean>("mayReturn"))
+                assertEquals("$ime $reset", ime == gboard, get<Boolean>("unsure"))
             }
         }
     }

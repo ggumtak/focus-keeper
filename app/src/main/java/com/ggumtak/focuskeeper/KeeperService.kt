@@ -136,6 +136,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var mayReturn = false
     // It was on screen then, but the app may have hidden it before it heard of that.
     private var unsure = false
+    private var raisedAt = 0L
     // How far up the raised keyboard pushed the message box.
     private var boxBottom = Int.MAX_VALUE
     private var seenWindows: List<WindowMark>? = null
@@ -619,7 +620,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         boxBottom = Int.MAX_VALUE
         sent = false
         lostAt = 0L
-        gate.open(now())
+        raisedAt = now()
+        gate.open(raisedAt)
         follow()
         return true
     }
@@ -630,7 +632,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         sent = false
         val up = showing()
         mayReturn = !up && (Build.VERSION.SDK_INT >= 30 || usesGboard())
-        unsure = up && Build.VERSION.SDK_INT >= 30
+        unsure = up && (Build.VERSION.SDK_INT >= 30 || usesGboard())
         if (softKeyboardController.showMode == SHOW_MODE_IGNORE_HARD_KEYBOARD)
             softKeyboardController.setShowMode(SHOW_MODE_AUTO)
         updatePrefs.edit().remove(RAISED).apply()
@@ -639,7 +641,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         worker.postDelayed(settled, NEWS_WAIT)
         if (mayReturn && usesGboard()) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
         follow()
-        worker.postDelayed(::wakeForeground, 700L) // The page changes size, which may drop the focus.
+        // The page changes size, which may drop the focus. A check that is due already would only move back.
+        worker.postDelayed({ if (cycle.due == null) wakeForeground() }, 700L)
     }
 
     /** Changing the mode restarts the keyboard app, which garbles a syllable being typed. */
@@ -688,16 +691,20 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var untold = false
     private val settled = Runnable {
         untold = false
-        if (unsure || !usesGboard()) mayReturn = false
-        unsure = false
+        if (!usesGboard()) {
+            mayReturn = false
+            unsure = false
+        }
     }
 
     /** Only a keyboard app that heard of the change shows its small form. */
     private fun checkTold() {
         if (!unsure || gate.state != KeyboardGate.State.HELD) return
         val height = keyboardHeight()
-        if (height == 0) mayReturn = true
-        else if (height < fullHeight()) {
+        if (height == 0) {
+            if (!mayReturn && usesGboard()) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
+            mayReturn = true
+        } else if (height < fullHeight()) {
             unsure = false
             mayReturn = false
         }
@@ -1050,7 +1057,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     // While the keyboard is still there, its app hears of the change at once. Many apps take
                     // the focus away after sending, and it would come up again when the box gets it back.
                     // A tap may not have reached the button yet, which moves with the keyboard.
-                    if (next?.clickAccepted == true && prior?.pressed != true && showing()) lowerSent()
+                    if (next?.clickAccepted == true && prior?.pressed != true && showing())
+                        protect("화면 키보드") { lowerSent() }
                     if (next != null) {
                         pressed = next.pressed
                         remember(key, next.field)
@@ -1079,8 +1087,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             Diagnostics.failure("단축키", error)
             Errors.record("shortcut", error)
         } finally {
-            // Sent from the physical keyboard, so the on-screen one is no longer needed.
-            if (prior != null && pendingSend == null) protect("화면 키보드") { lowerSent() }
+            // Sent from the physical keyboard, so the on-screen one is no longer needed, unless a finger asked for it since.
+            if (prior != null && pendingSend == null && raisedAt <= command.time) protect("화면 키보드") { lowerSent() }
         }
     }
 
