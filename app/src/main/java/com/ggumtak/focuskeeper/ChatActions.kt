@@ -313,13 +313,14 @@ internal class ChatActions(
             if (!field.refresh()) return false
             if (field.isVisibleToUser) excluded.add(field.box())
         }
-        val swipe = ScrollPolicy.swipe(expected, screen, excluded, unit, down, page) ?: return false
+        val size = service.settings.scrollSize()
+        val swipe = ScrollPolicy.swipe(expected, screen, excluded, unit, down, page, size) ?: return false
         val path = Path().apply {
             moveTo(swipe.x.toFloat(), swipe.fromY.toFloat())
             lineTo(swipe.x.toFloat(), swipe.toY.toFloat())
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, if (page) 300L else 255L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, ScrollPolicy.duration(page, size)))
             .build()
         val area = BoxBounds(swipe.x, minOf(swipe.fromY, swipe.toY), swipe.x + 1, maxOf(swipe.fromY, swipe.toY) + 1)
         return validWindow(area) && fresh(gesture = true) && service.dispatchGesture(gesture, null, null)

@@ -29,6 +29,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -44,10 +45,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
+import kotlin.math.roundToInt
 
 internal fun Context.open(intent: Intent, failure: String) {
     try {
@@ -154,6 +158,35 @@ private fun ServiceStatus(
     }
 }
 
+@Composable
+private fun ScrollSize(prefs: SharedPreferences) {
+    var size by remember { mutableIntStateOf(prefs.scrollSize()) }
+    val range = ScrollPolicy.SIZES
+    Column(Modifier.padding(horizontal = 18.dp)) {
+        Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("스크롤 거리", Modifier.weight(1f))
+            Text("$size%", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
+        }
+        Slider(
+            value = size.toFloat(),
+            onValueChange = { value ->
+                val next = (value / 10).roundToInt() * 10
+                if (next != size) {
+                    size = next
+                    prefs.edit { putInt(SCROLL_SIZE, next) }
+                }
+            },
+            modifier = Modifier.semantics { contentDescription = "스크롤 거리" },
+            valueRange = range.first.toFloat()..range.last.toFloat(),
+            steps = (range.last - range.first) / 10 - 1,
+        )
+        Text(
+            "조합 키 + ↑/↓에만 적용되고, 100%가 이전 버전과 같은 거리예요.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun ShortcutPanel() {
@@ -169,7 +202,7 @@ private fun ShortcutPanel() {
             ) {
                 Heading("키보드 단축키")
                 Text("선택한 앱에서 사용해요. 방향키를 길게 누르면 계속 이동해요.")
-                Text("$modifier + ↑ / ↓  ·  화면의 약 1/3 이동")
+                Text("$modifier + ↑ / ↓  ·  설정한 거리만큼 이동")
                 Text("$modifier + Shift + ↑ / ↓  ·  한 페이지 이동")
                 Text("Page Up / Page Down  ·  한 페이지 이동")
                 Text("Ctrl + Enter  ·  입력한 메시지 한 번 전송 (숫자 키패드 Enter도 가능)")
@@ -201,8 +234,9 @@ private fun ShortcutPanel() {
                     )
                 }
             }
+            ScrollSize(prefs)
             Text(
-                "조합 키 + ↑ / ↓   화면의 약 1/3 이동\n" +
+                "조합 키 + ↑ / ↓   설정한 거리만큼 이동\n" +
                     "조합 키 + Shift + ↑ / ↓   한 페이지 이동\n" +
                     "Page Up / Page Down   한 페이지 이동",
                 Modifier.padding(horizontal = 18.dp, vertical = 8.dp),

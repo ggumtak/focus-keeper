@@ -60,13 +60,28 @@ class ChatPolicyTest {
     @Test fun swipeRespectsEdgesDirectionDistanceAndInput() {
         val step = requireNotNull(ScrollPolicy.swipe(screen, screen, listOf(input), unit, true, false))
         assertEquals(500, step.x)
-        assertEquals(600, step.fromY - step.toY)
+        assertEquals(300, step.fromY - step.toY)
         assertTrue(step.fromY < input.top && step.toY > unit)
         val page = requireNotNull(ScrollPolicy.swipe(chat, screen, listOf(input), unit, false, true))
         assertTrue(page.toY - page.fromY > 600)
         assertTrue(page.fromY > chat.top && page.toY < chat.bottom)
         assertNull(ScrollPolicy.swipe(chat, screen, listOf(chat), unit, false, true))
         assertNull(ScrollPolicy.swipe(BoxBounds(0, 0, 40, 1000), screen, emptyList(), unit, true, false))
+    }
+
+    @Test fun theSettingScalesAStepButNotAPage() {
+        fun swipe(size: Int, page: Boolean = false, box: BoxBounds = screen) =
+            requireNotNull(ScrollPolicy.swipe(box, screen, listOf(input), unit, true, page, size))
+        fun length(size: Int, page: Boolean = false) = swipe(size, page).run { fromY - toY }
+        assertEquals(listOf(120, 300, 600), listOf(20, ScrollPolicy.DEFAULT_SIZE, 100).map { length(it) })
+        assertEquals(length(100, page = true), length(20, page = true))
+        assertEquals(listOf(129L, 190L, 255L), listOf(20, 50, 100).map { ScrollPolicy.duration(false, it) })
+        assertEquals(300L, ScrollPolicy.duration(true, 20))
+        // Speed^1.74, the rolling after the swipe, shrinks as much as the swipe itself.
+        for (size in 20..100 step 10) {
+            val speed = size / 100.0 * 255 / ScrollPolicy.duration(false, size)
+            assertEquals(size / 100.0, Math.pow(speed, 1.736), 0.01)
+        }
     }
 
     @Test fun neverGuessesAnUnrememberedInput() {
