@@ -13,6 +13,7 @@ internal const val APPS = "apps"
 internal const val SCROLL = "scroll"
 internal const val SEND = "send"
 internal const val USE_CTRL = "scroll_ctrl"
+internal const val SCROLL_SIZE = "scroll_size"
 internal const val TOUCH_KEYBOARD = "touch_keyboard"
 
 internal enum class SendIssue(val reason: String) {
@@ -27,6 +28,9 @@ internal enum class SendIssue(val reason: String) {
 
 internal val Context.settings: SharedPreferences
     get() = getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+internal fun SharedPreferences.scrollSize(): Int =
+    getInt(SCROLL_SIZE, ScrollPolicy.DEFAULT_SIZE).coerceIn(ScrollPolicy.SIZES)
 
 internal fun SharedPreferences.selected(geminiInstalled: Boolean): Set<String> =
     getStringSet(APPS, null)?.let(AppAliases::normalize)

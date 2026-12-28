@@ -3,6 +3,8 @@ package com.ggumtak.focuskeeper
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToLong
 
 internal data class BoxBounds(val left: Int, val top: Int, val right: Int, val bottom: Int) {
     val width get() = right - left
@@ -22,6 +24,10 @@ internal data class ScrollTarget(
 )
 
 internal object ScrollPolicy {
+    /** How far one step goes, in percent of the distance used up to 1.4.2. */
+    val SIZES = 20..100
+    const val DEFAULT_SIZE = 50
+
     fun pick(targets: List<ScrollTarget>, screen: BoxBounds, input: BoxBounds?): Int? {
         val boxes = targets.map { it.box.clip(screen) }
         return targets.indices.filter { i ->
@@ -42,7 +48,7 @@ internal object ScrollPolicy {
 
     fun swipe(
         container: BoxBounds, screen: BoxBounds, fields: List<BoxBounds>, edge: Int,
-        down: Boolean, page: Boolean,
+        down: Boolean, page: Boolean, size: Int = DEFAULT_SIZE,
     ): Swipe? {
         val safe = container.clip(BoxBounds(
             screen.left + edge, screen.top + edge, screen.right - edge, screen.bottom - edge,
@@ -59,10 +65,15 @@ internal object ScrollPolicy {
         }
         val room = bottom - top
         if (room < 2 * edge) return null
-        val distance = if (page) room * 9 / 10 else min(screen.height / 3, room * 2 / 3)
+        val distance = if (page) room * 9 / 10 else min(screen.height / 3, room * 2 / 3) * size / 100
         val start = top + (room - distance) / 2
         return if (down) Swipe(x, start + distance, start) else Swipe(x, start, start + distance)
     }
+
+    // The list keeps rolling after the swipe, by about speed^1.74 on Android. A shorter swipe has to be
+    // quicker too, or the rolling shrinks more than the swipe and half the size goes less than half as far.
+    fun duration(page: Boolean, size: Int): Long =
+        if (page) 300L else (255 * (size / 100.0).pow(0.424)).roundToLong()
 }
 
 internal enum class SendMatch(val label: String) {

@@ -68,8 +68,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private val power by lazy { requireNotNull(getSystemService(PowerManager::class.java)) }
     private val accessibility by lazy { requireNotNull(getSystemService(AccessibilityManager::class.java)) }
     private val keyguard by lazy { requireNotNull(getSystemService(KeyguardManager::class.java)) }
-    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
-        protect("설정 변경") { if (connected) configure() }
+    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        // The scroll distance is read at each key press.
+        if (key != SCROLL_SIZE) protect("설정 변경") { if (connected) configure() }
     }
     private val revision = AtomicLong()
     @Volatile private var packages = emptySet<String>()
