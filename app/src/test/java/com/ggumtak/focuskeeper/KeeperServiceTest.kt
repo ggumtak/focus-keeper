@@ -163,7 +163,7 @@ class KeeperServiceTest {
         set("packages", setOf(app))
         set("attached", true)
         set("current", key)
-        if (gate.state == KeyboardGate.State.FREE) gate.hold()
+        if (gate.state == KeyboardGate.State.FREE && get("touchOnly") && service.keyboardShownByAndroid() == false) gate.hold()
     }
 
     private fun lastTouch() = Diagnostics.javaClass.getDeclaredField("touch").apply { isAccessible = true }.get(Diagnostics).toString()
@@ -283,6 +283,7 @@ class KeeperServiceTest {
 
         fun focus() { if (!up) ups++; place(true, 900) }
         fun drop() = place(false, 0)
+        fun noKeyboard() = place(true, 0)
 
         /** The page changes all the time, as an answer that is being written does. */
         fun run(ms: Long) = repeat((ms / 250).toInt()) {
@@ -368,6 +369,63 @@ class KeeperServiceTest {
         assertTrue(gate.resting)
     }
 
+    /** Nothing raises or hides the keyboard with the option for touches off, or Android's own one on. */
+    @Test fun aClosedKeyboardStaysClosedWithoutTheOptionForTouches() {
+        show(box())
+        val chat = LoopingChat()
+        for ((touches, android) in listOf(false to 0, true to 1, false to 1)) {
+            Settings.Secure.putInt(service.contentResolver, "show_ime_with_hard_keyboard", android)
+            set("touchOnly", touches)
+            gate.free()
+            for (round in 1..3) {
+                val name = "$touches $android $round"
+                chat.focus()
+                chat.run(2_000)
+                assertTrue(name, chat.up)
+                chat.ups = 0
+                chat.asked = 0
+                chat.drop()
+                chat.run(20_000)
+                assertEquals(name, 0, chat.ups)
+                assertEquals(name, 0, chat.asked)
+                assertEquals(name, KeyboardGate.State.FREE, gate.state)
+            }
+            // The next letter asks for the box.
+            waited(down(KeyEvent.KEYCODE_A))
+            later(1)
+            assertEquals(1, chat.asked)
+        }
+    }
+
+    /** Without a keyboard that was closed, the focus comes back by itself as ever. */
+    @Test fun aLostFocusComesBackWithoutTheOptionForTouches() {
+        show(box())
+        val chat = LoopingChat()
+        set("touchOnly", false)
+        gate.free()
+        chat.focus()
+        chat.noKeyboard()
+        chat.run(2_000)
+        chat.asked = 0
+        chat.drop()
+        chat.run(3_000)
+        assertTrue(chat.asked > 0)
+    }
+
+    @Test fun copyingInAnotherAppKeepsTheRest() {
+        show(box())
+        val chat = LoopingChat()
+        chat.touch()
+        chat.drop()
+        chat.run(2_000)
+        val rested = get<Any?>("restedIn")
+        assertTrue(rested != null)
+        gate.free()
+        call("typed", false)
+        later(50)
+        assertEquals(rested, get<Any?>("restedIn"))
+    }
+
     /** Giving the box the focus would drop what is selected in the chat. */
     @Test fun copyingLeavesTheBoxResting() {
         show(box())
@@ -441,7 +499,9 @@ class KeeperServiceTest {
         chat.touch()
         service.onConfigurationChanged(service.resources.configuration)
         screen(0)
-        later(1_000)
+        later(500)
+        call("accept", key, Change.FOCUS, SystemClock.uptimeMillis()) // The app starts anew.
+        later(500)
         assertEquals(KeyboardGate.State.OPEN, gate.state)
         screen(900)
         later(2_000)

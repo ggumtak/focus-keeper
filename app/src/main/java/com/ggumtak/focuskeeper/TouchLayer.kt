@@ -45,7 +45,8 @@ internal class KeyboardGate {
         state = State.FREE
         resting = false
     }
-    fun rest() { resting = state == State.HELD }
+    /** [unwatched] without the option that only a touch opens the keyboard. */
+    fun rest(unwatched: Boolean = false) { resting = state == if (unwatched) State.FREE else State.HELD }
     fun wake() { resting = false }
     fun hold() { state = State.HELD }
     fun open(now: Long) {
