@@ -84,6 +84,20 @@ class ChatPolicyTest {
         }
     }
 
+    @Test fun aShortStepStopsBeforeItLetsGo() {
+        fun length(size: Int, slop: Int) =
+            requireNotNull(ScrollPolicy.swipe(screen, screen, listOf(input), unit, true, false, size, slop)).run { fromY - toY }
+        assertEquals(5, ScrollPolicy.SIZES.first)
+        assertEquals(listOf(true, true, true, false, false), listOf(5, 10, 15, 20, 100).map { ScrollPolicy.holds(false, it) })
+        assertFalse(ScrollPolicy.holds(true, 5))
+        // What the list moves is the swipe without its first bit, a quarter of what 20% moves with the rolling.
+        assertEquals(listOf(52, 105, 157), listOf(5, 10, 15).map { length(it, 20) - 20 })
+        // Together with the rest it ends before the next repeat of a held key.
+        assertTrue(ScrollPolicy.duration(false, 5) + ScrollPolicy.HOLD < 340)
+        // From 20% on nothing has changed.
+        assertEquals(length(20, 0), length(20, 20))
+    }
+
     @Test fun neverGuessesAnUnrememberedInput() {
         val other = Field("other", 0, 0, 100, 60)
         val fields = listOf(field, other)

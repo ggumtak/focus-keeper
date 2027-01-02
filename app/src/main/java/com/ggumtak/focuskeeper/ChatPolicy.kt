@@ -25,8 +25,14 @@ internal data class ScrollTarget(
 
 internal object ScrollPolicy {
     /** How far one step goes, in percent of the distance used up to 1.4.2. */
-    val SIZES = 20..100
+    val SIZES = 5..100
     const val DEFAULT_SIZE = 50
+
+    /** Below this the swipe stops before it lets go, so the list does not roll on. How far it would
+     * roll depends on the app, and a quick short swipe rolls further than it moves. */
+    private const val ROLLS_FROM = 20
+    const val HOLD = 120L
+    fun holds(page: Boolean, size: Int) = !page && size < ROLLS_FROM
 
     fun pick(targets: List<ScrollTarget>, screen: BoxBounds, input: BoxBounds?): Int? {
         val boxes = targets.map { it.box.clip(screen) }
@@ -48,7 +54,7 @@ internal object ScrollPolicy {
 
     fun swipe(
         container: BoxBounds, screen: BoxBounds, fields: List<BoxBounds>, edge: Int,
-        down: Boolean, page: Boolean, size: Int = DEFAULT_SIZE,
+        down: Boolean, page: Boolean, size: Int = DEFAULT_SIZE, slop: Int = 0,
     ): Swipe? {
         val safe = container.clip(BoxBounds(
             screen.left + edge, screen.top + edge, screen.right - edge, screen.bottom - edge,
@@ -65,7 +71,13 @@ internal object ScrollPolicy {
         }
         val room = bottom - top
         if (room < 2 * edge) return null
-        val distance = if (page) room * 9 / 10 else min(screen.height / 3, room * 2 / 3) * size / 100
+        val step = min(screen.height / 3, room * 2 / 3) * size / 100
+        val distance = when {
+            page -> room * 9 / 10
+            // Rolling adds about three quarters to a swipe, and the first bit of any swipe moves nothing.
+            holds(page, size) -> min(step * 7 / 4 + slop, room * 9 / 10)
+            else -> step
+        }
         val start = top + (room - distance) / 2
         return if (down) Swipe(x, start + distance, start) else Swipe(x, start, start + distance)
     }
@@ -73,7 +85,7 @@ internal object ScrollPolicy {
     // The list keeps rolling after the swipe, by about speed^1.74 on Android. A shorter swipe has to be
     // quicker too, or the rolling shrinks more than the swipe and half the size goes less than half as far.
     fun duration(page: Boolean, size: Int): Long =
-        if (page) 300L else (255 * (size / 100.0).pow(0.424)).roundToLong()
+        if (page) 300L else if (holds(page, size)) 120L else (255 * (size / 100.0).pow(0.424)).roundToLong()
 }
 
 internal enum class SendMatch(val label: String) {

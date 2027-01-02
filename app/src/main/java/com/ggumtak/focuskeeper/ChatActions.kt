@@ -6,6 +6,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
+import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 
@@ -38,6 +39,7 @@ internal class ChatActions(
 ) {
     private val metrics = service.resources.displayMetrics
     private val unit = (48 * metrics.density).toInt().coerceAtLeast(1)
+    private val slop = ViewConfiguration.get(service).scaledTouchSlop
     private val screen = service.screenBounds()
     private val children = mutableListOf<AccessibilityNodeInfo>()
     private val inputs = mutableListOf<AccessibilityNodeInfo>()
@@ -314,16 +316,36 @@ internal class ChatActions(
             if (field.isVisibleToUser) excluded.add(field.box())
         }
         val size = service.settings.scrollSize()
-        val swipe = ScrollPolicy.swipe(expected, screen, excluded, unit, down, page, size) ?: return false
+        val swipe = ScrollPolicy.swipe(expected, screen, excluded, unit, down, page, size, slop) ?: return false
         val path = Path().apply {
             moveTo(swipe.x.toFloat(), swipe.fromY.toFloat())
             lineTo(swipe.x.toFloat(), swipe.toY.toFloat())
         }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, ScrollPolicy.duration(page, size)))
-            .build()
+        val holds = ScrollPolicy.holds(page, size)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, ScrollPolicy.duration(page, size), holds)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val rest = if (holds) Rest(service, stroke, swipe) else null
         val area = BoxBounds(swipe.x, minOf(swipe.fromY, swipe.toY), swipe.x + 1, maxOf(swipe.fromY, swipe.toY) + 1)
-        return validWindow(area) && fresh(gesture = true) && service.dispatchGesture(gesture, null, null)
+        return validWindow(area) && fresh(gesture = true) && service.dispatchGesture(gesture, rest, null)
+    }
+
+    /** Keeps the finger almost still for a moment before lifting it. Android sends nothing for a finger that
+     * does not move at all, and some lists then still roll on. Outlives this pass, so it holds no node. */
+    private class Rest(
+        private val service: AccessibilityService, private val stroke: GestureDescription.StrokeDescription,
+        private val swipe: Swipe,
+    ) : AccessibilityService.GestureResultCallback() {
+        override fun onCompleted(done: GestureDescription?) {
+            val end = swipe.toY.toFloat()
+            val path = Path().apply {
+                moveTo(swipe.x.toFloat(), end)
+                lineTo(swipe.x.toFloat(), if (swipe.toY < swipe.fromY) end - 2 else end + 2)
+            }
+            runCatching {
+                val still = stroke.continueStroke(path, 0L, ScrollPolicy.HOLD, false)
+                service.dispatchGesture(GestureDescription.Builder().addStroke(still).build(), null, null)
+            }.onFailure { Errors.record("scroll", it) }
+        }
     }
 
     private fun candidate(control: Control, input: BoxBounds, refresh: Boolean = false): SendButton? {
