@@ -39,6 +39,7 @@ internal class KeyboardGate {
     @Volatile var resting = false
         private set
     private var goneAt = 0L
+    private var refocused = false
 
     fun free() {
         state = State.FREE
@@ -53,6 +54,7 @@ internal class KeyboardGate {
         seen = false
         resting = false
         goneAt = 0L
+        refocused = false
     }
 
     /** True until the keyboard of the last touch has had time to appear. */
@@ -61,10 +63,20 @@ internal class KeyboardGate {
     /** Two looks, as a window list read in the middle of a change may miss the keyboard. */
     fun closed(now: Long, showing: Boolean): Boolean {
         if (state != State.OPEN) return false
+        // Closed, and the app opened it again together with the focus, all between two looks.
+        if (showing && goneAt != 0L && refocused) return true
         if (showing) seen = true
         if (showing || rising(now)) goneAt = 0L
         else if (goneAt == 0L) goneAt = now
+        if (goneAt == 0L) refocused = false
         return goneAt != 0L && now - goneAt >= GONE
+    }
+
+    /** A box of the app just got the focus. */
+    fun focused(now: Long, showing: Boolean) {
+        if (state != State.OPEN || !seen || showing && goneAt == 0L) return
+        if (goneAt == 0L) goneAt = now
+        refocused = true
     }
 
     val leaving get() = state == State.OPEN && goneAt != 0L

@@ -208,6 +208,26 @@ class FocusCycleTest {
         assertTrue(gate.closed(74_400, showing = false))
     }
 
+    @Test fun aKeyboardThatTheAppOpensAgainAtOnceWasClosed() {
+        val gate = KeyboardGate()
+        gate.open(1_000)
+        gate.focused(1_100, showing = false) // The focus of the touch itself.
+        assertFalse(gate.closed(1_200, showing = true))
+        gate.focused(1_300, showing = true)
+        assertFalse(gate.closed(1_400, showing = true))
+        assertFalse(gate.closed(5_000, showing = false)) // One look missed it.
+        assertFalse(gate.closed(5_100, showing = true))
+        gate.focused(5_200, showing = true)
+        assertFalse(gate.closed(5_300, showing = true))
+        assertFalse(gate.closed(6_000, showing = false))
+        gate.focused(6_050, showing = true)
+        assertTrue(gate.closed(6_100, showing = true))
+        gate.open(7_000)
+        assertFalse(gate.closed(7_500, showing = true))
+        gate.focused(8_000, showing = false) // Seen only together with the focus.
+        assertTrue(gate.closed(8_100, showing = true))
+    }
+
     @Test fun theBoxRestsOnlyUntilTheNextTouch() {
         val gate = KeyboardGate()
         gate.rest()

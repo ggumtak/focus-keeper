@@ -368,6 +368,89 @@ class KeeperServiceTest {
         assertTrue(gate.resting)
     }
 
+    /** Giving the box the focus would drop what is selected in the chat. */
+    @Test fun copyingLeavesTheBoxResting() {
+        show(box())
+        val chat = LoopingChat()
+        chat.touch()
+        chat.drop()
+        chat.run(2_000)
+        val ctrl = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        call("handleKey", down(KeyEvent.KEYCODE_C, ctrl))
+        assertTrue(gate.resting)
+        call("handleKey", down(KeyEvent.KEYCODE_V, ctrl))
+        assertFalse(gate.resting)
+    }
+
+    @Test fun aClosedKeyboardStaysClosedAfterALookElsewhere() {
+        show(box())
+        val chat = LoopingChat()
+        for (leave in listOf("releaseKeyboard", "cancelPending")) {
+            chat.touch()
+            chat.drop()
+            chat.run(2_000)
+            chat.ups = 0
+            call(leave)
+            later(1)
+            assertEquals(KeyboardGate.State.FREE, gate.state)
+            set("current", key)
+            call("guardKeyboard")
+            assertTrue(leave, gate.resting)
+            chat.run(20_000)
+            assertEquals(leave, 0, chat.ups)
+        }
+        // Another window starts as usual.
+        call("releaseKeyboard")
+        set("current", WindowKey(app, 5))
+        call("guardKeyboard")
+        assertFalse(gate.resting)
+    }
+
+    @Test fun aKeyboardThatAlwaysComesBackIsNotHiddenForever() {
+        show(box())
+        val chat = LoopingChat()
+        ModeShadow.onChange = { if (it == SHOW_MODE_AUTO) chat.focus() else if (it == SHOW_MODE_HIDDEN) chat.drop() }
+        chat.focus()
+        chat.run(3_000)
+        val before = ModeShadow.changes
+        chat.run(60_000)
+        assertTrue("${ModeShadow.changes - before}", ModeShadow.changes - before <= 6)
+        val settled = ModeShadow.changes
+        chat.run(30_000)
+        assertEquals(settled, ModeShadow.changes)
+        assertTrue(chat.up)
+    }
+
+    @Test fun deletingCountsAsTyping() {
+        show(box())
+        val chat = LoopingChat()
+        chat.focus()
+        repeat(20) {
+            call("handleKey", down(KeyEvent.KEYCODE_DEL, repeat = it))
+            call("accept", key, Change.CONTENT, SystemClock.uptimeMillis())
+            later(250)
+        }
+        assertTrue(chat.up)
+        chat.run(4_000)
+        assertFalse(chat.up)
+    }
+
+    @Test fun turningThePhoneIsNoClosing() {
+        show(box())
+        val chat = LoopingChat()
+        chat.touch()
+        service.onConfigurationChanged(service.resources.configuration)
+        screen(0)
+        later(1_000)
+        assertEquals(KeyboardGate.State.OPEN, gate.state)
+        screen(900)
+        later(2_000)
+        assertEquals(KeyboardGate.State.OPEN, gate.state)
+        screen(0)
+        later(600)
+        assertEquals(KeyboardGate.State.HELD, gate.state)
+    }
+
     @Test fun aKeyGoesToTheSearchBoxTheUserMovedTo() {
         show(box())
         val chat = LoopingChat()
@@ -406,7 +489,7 @@ class KeeperServiceTest {
     }
 
     /** Gboard's round button floats far above its thin bar. */
-    @Test fun aFloatingButtonIsNoKeyboard() {
+    @Test @Config(sdk = [30, 35]) fun aFloatingButtonIsNoKeyboard() {
         show(box(), keyboard = 60)
         val shown = FocusShadow.shown
         fun height(vararg more: Rect): Int {
