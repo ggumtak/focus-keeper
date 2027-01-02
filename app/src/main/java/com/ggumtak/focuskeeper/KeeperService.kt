@@ -157,7 +157,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     @Volatile private var hides = 0
     private var restedIn: WindowKey? = null // The box rests there, also after a look at another app.
     private var wasUp: WindowKey? = null // The keyboard was up there, see unwatched().
-    private var wasUpAt = 0L
+    private var goneSince = 0L
+    private var sentAt = -3_000L
     private var lookPending = false
     @Volatile private var turnedAt = -2_000L
     @Volatile private var hiding = false
@@ -309,6 +310,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 protect("서비스 적용") {
                     if (!connected || version != configVersion.get()) return@protect
                     keyboardOnly = only
+                    if (keyboard && !attached) worker.post { restedIn = null } // The box had its focus meanwhile.
                     attached = keyboard
                     touchOnly = hide
                     Diagnostics.serviceKeyboard = keyboard
@@ -1182,6 +1184,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     return stopped("화면 탐색 중 변경")
                 actions.focusedField()?.let { remember(key, it) }
                 if (sending) {
+                    sentAt = now()
                     val result = if (prior != null && pressed) actions.outcome(prior)
                         else actions.send(memory[key], prior) { session.get() == command.stamp }
                     val failure = prior != null && !prior.clickAccepted && prior.target.method != SendMatch.IME
@@ -1403,16 +1406,23 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private fun unwatched() = gate.state == KeyboardGate.State.FREE && attached &&
         options.shouldFilter(packages.isNotEmpty(), keyboardOnly, attached, touchOnly)
 
-    private val lookUp = Runnable {
+    private val lookUp: Runnable = Runnable {
         lookPending = false
-        guarded { if (unwatched()) lookForKeyboard() }
+        guarded {
+            val front = (if (unwatched()) current?.let { resolveWindow(packages, it) } else null) ?: return@guarded
+            front.root.release()
+            if (front.key != current) return@guarded
+            lookForKeyboard()
+            if (wasUp != null && goneSince != 0L && !lookPending) lookPending = worker.postDelayed(lookUp, 3_000L)
+        }
     }
 
     private fun lookForKeyboard() {
         if (showing()) {
             wasUp = current
-            wasUpAt = now()
-        } else if (now() - wasUpAt > 3_000) wasUp = null // The box kept the focus.
+            goneSince = 0L
+        } else if (goneSince == 0L) goneSince = now()
+        else if (now() - goneSince >= 2_500) wasUp = null // Closed, and the box kept the focus.
     }
 
     /** True if the keyboard may be on its way down. */
@@ -1420,10 +1430,16 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (!unwatched()) return false
         if (key == restedIn) gate.rest(unwatched = true)
         if (wasUp != key) return false
+        // Sending may take the focus and the keyboard away, and letters need the box at once.
+        if (now() - sentAt < 2_500 || typing()) {
+            wasUp = null
+            return false
+        }
         if (showing()) {
             if (lostAt == 0L) lostAt = now()
             return now() - lostAt < 600
         }
+        if (now() - turnedAt < 1_500L) return true
         wasUp = null
         gate.rest(unwatched = true)
         restedIn = key
@@ -1641,6 +1657,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 pendingVerification = null
                 memory.clear()
                 messageBox = null
+                wasUp = null
+                lookPending = false
                 lastBox?.release()
                 lastBox = null
                 if (untold || unsure) worker.postDelayed(settled, NEWS_WAIT)

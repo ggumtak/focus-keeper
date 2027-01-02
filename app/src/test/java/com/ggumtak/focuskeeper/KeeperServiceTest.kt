@@ -412,6 +412,37 @@ class KeeperServiceTest {
         assertTrue(chat.asked > 0)
     }
 
+    /** The app may drop the focus and the keyboard on sending, or a letter may come right after that. */
+    @Test fun sendingAndTypingGiveTheFocusBackWithoutTheOptionForTouches() {
+        show(box())
+        val chat = LoopingChat()
+        set("touchOnly", false)
+        gate.free()
+        for (time in listOf("sentAt", "typedAt")) {
+            chat.focus()
+            chat.run(4_000)
+            chat.asked = 0
+            set(time, SystemClock.uptimeMillis())
+            chat.drop()
+            chat.run(3_000)
+            assertTrue(time, chat.asked > 0)
+            assertFalse(time, gate.resting)
+        }
+    }
+
+    /** Screen off and settings drop all that waits, and so the look at the keyboard too. */
+    @Test fun aLookThatWasDroppedIsMadeAgain() {
+        show(box())
+        val chat = LoopingChat()
+        set("touchOnly", false)
+        gate.free()
+        chat.focus()
+        set("lookPending", true)
+        call("cancelPending")
+        later(50)
+        assertFalse(get("lookPending"))
+    }
+
     @Test fun copyingInAnotherAppKeepsTheRest() {
         show(box())
         val chat = LoopingChat()
