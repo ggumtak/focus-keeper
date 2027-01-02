@@ -12,6 +12,8 @@ import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.Region
+import android.graphics.RegionIterator
 import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Handler
@@ -47,7 +49,16 @@ private val keysCanWait = Build.VERSION.SDK_INT >= 33
 /** Android lets a key go by itself after 500 ms, but repeats one that is 400 ms old. */
 private const val KEY_WAIT = 300L
 internal const val RAISED = "raised"
+internal const val HIDING = "hiding"
+/** Shorter than this, Android brings the keyboard back as soon as it may. */
+private const val HIDE = 1_000L
+/** A key that ends the hiding waits for the keyboard app, which would hold it back otherwise. */
+private const val UNHIDE_WAIT = 100L
+/** The same for one that gives the box the focus back. */
+private const val WAKE_WAIT = 350L
 private const val FOLLOW = 200L
+/** An app that opens the closed keyboard again leaves it away for only about 0.1 s. */
+private const val OPEN_LOOK = 100L
 private const val POINTER_REST = 3_000L
 /** Since version 11 Android tells hidden apps of a changed setting only after 10 s. */
 private const val NEWS_WAIT = 12_000L
@@ -135,13 +146,23 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
     private var layerRest = 0L
     private var followUntil = 0L
     // The keyboard app was hidden when it was told to stay down, so it may come back once.
-    private var mayReturn = false
+    @Volatile private var mayReturn = false
     // It was on screen then, but the app may have hidden it before it heard of that.
     private var unsure = false
     private var raisedAt = 0L
     private var loweredAt = 0L
-    // How far up the raised keyboard pushed the message box.
-    private var boxBottom = Int.MAX_VALUE
+    private var loweredUp = false // It was still on screen then, and needs a moment to go.
+    private var lookedAt = 0L
+    private var hidAt = 0L
+    @Volatile private var hides = 0
+    private var restedIn: WindowKey? = null // The box rests there, also after a look at another app.
+    private var wasUp: WindowKey? = null // The keyboard was up there, see unwatched().
+    private var goneSince = 0L
+    private var sentAt = -3_000L
+    private var lookPending = false
+    @Volatile private var turnedAt = -2_000L
+    @Volatile private var hiding = false
+    private val modeLock = Any() // A key press changes the mode from the main thread.
     private var seenWindows: List<WindowMark>? = null
     private var skipped = 0
     private var messageBox: Pair<WindowKey, Field>? = null
@@ -289,6 +310,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 protect("서비스 적용") {
                     if (!connected || version != configVersion.get()) return@protect
                     keyboardOnly = only
+                    if (keyboard && !attached) worker.post { restedIn = null } // The box had its focus meanwhile.
                     attached = keyboard
                     touchOnly = hide
                     Diagnostics.serviceKeyboard = keyboard
@@ -346,6 +368,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     override fun onConfigurationChanged(newConfig: Configuration) = protect("기기 설정") {
         super.onConfigurationChanged(newConfig)
+        turnedAt = now()
         updateKeyboard()
     }
 
@@ -378,6 +401,10 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         val down = event.action == KeyEvent.ACTION_DOWN
         val device = event.deviceId
         waitForTouch(event, down)
+        if (down && event.repeatCount == 0) {
+            if (wantsBox(event) && stopHiding() && keysCanWait) Passing().await(event.eventTime + UNHIDE_WAIT)
+            if (gate.resting && wantsBox(event)) wakeBox(event.eventTime + WAKE_WAIT, presses = event.keyCode in pressingKeys)
+        }
         if (event.keyCode == KeyEvent.KEYCODE_CTRL_LEFT || event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT) {
             ctrlKeys.change(device, event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT, down && !event.isCanceled)
             return false
@@ -391,12 +418,16 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             KeyEvent.KEYCODE_NUMPAD_ENTER -> ShortcutKey.NUMPAD_ENTER
             else -> ShortcutKey.OTHER
         }
+        if (down && event.keyCode in writingKeys && !event.isCtrlPressed && !event.isAltPressed) {
+            typedAt = now()
+            hides = 0
+        }
         // Fold repeats and the paired UP into the original send entry before
         // touching the input revision, querying the window, or recording a key.
         if (shortcuts.finishHeldSend(device, key, down)) return true
         if (down && event.repeatCount == 0) inputRevision.incrementAndGet()
         if (key == ShortcutKey.OTHER) {
-            if (down && event.repeatCount == 0 && event.isPrintingKey) typed()
+            if (down && event.repeatCount == 0 && event.isPrintingKey) typed(wantsBox(event))
             return down && hidesAlt(event)
         }
         val modifiers = ctrlKeys.modifiers(device, KeyEvent.normalizeMetaState(event.metaState))
@@ -481,13 +512,65 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         passing?.await(keysDown.values.min() + KEY_WAIT)
     }
 
+    /** These write too, but Android does not count them as printing. */
+    private val writingKeys = setOf(KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_FORWARD_DEL)
+    private val pressingKeys = setOf(KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER)
     private val editingKeys = setOf(KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_FORWARD_DEL,
         KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER)
 
+    /** Not Ctrl + C, which copies what is selected in the chat. */
+    private fun wantsBox(event: KeyEvent) = !event.isAltPressed && !event.isMetaPressed &&
+        if (event.isCtrlPressed) event.keyCode == KeyEvent.KEYCODE_V else event.isPrintingKey || event.keyCode in editingKeys
+
+    /** The box rests without the focus since the keyboard was closed. The first key wants it back, and
+     * waits for it, so that the letter is not lost. */
+    private fun wakeBox(end: Long, presses: Boolean) {
+        gate.wake()
+        typedAt = now()
+        val pass = Passing()
+        worker.post {
+            guarded {
+                val front = if (power.isInteractive && !keyguard.isKeyguardLocked) resolveWindow(packages) else null
+                front?.root?.release()
+                if (front == null || !available(front.key)) return@guarded pass.over()
+                restedIn = null
+                // The user may have moved on to a search box meanwhile.
+                if (boxFocused(front.key, orButton = presses)) return@guarded pass.over()
+                cycle.reset(front.key)
+                cycle.typing()
+                // A key may not wait for the whole window to be read, so that comes later.
+                val given = boxRemains(front.key) && lastBox?.performAction(AccessibilityNodeInfo.ACTION_FOCUS) == true
+                if (!given) {
+                    accept(front.key, Change.KEY, now())
+                    current?.let { inspect(it, revision.get()) }
+                    schedule()
+                } else worker.postDelayed({ guarded { accept(front.key, Change.KEY, now()) } }, WAKE_WAIT)
+                whenFocused(front.key, pass, end)
+            }
+        }
+        if (keysCanWait) pass.await(end)
+    }
+
+    /** With [orButton] also true for a button reached with Tab, which Enter and Space press. */
+    private fun boxFocused(key: WindowKey, orButton: Boolean = false): Boolean {
+        readAfresh()
+        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        return (key.owns(node) && (node.acceptsText() || orButton && node.isClickable)).also { node.release() }
+    }
+
+    /** The app may ask for the keyboard again here. It stays until the typing rests, as the box may
+     * lose the focus, and the next letter, when it goes. */
+    private fun whenFocused(key: WindowKey, pass: Passing, end: Long) {
+        // A web page tells of its focus late, and the keyboard may come first.
+        if (boxFocused(key) || showing() || now() >= end) pass.over()
+        else worker.postDelayed({ guarded { whenFocused(key, pass, end) } }, 20L)
+    }
+
     /** Typing with no box focused is the clearest sign of a missed change. */
-    private fun typed() {
+    private fun typed(writes: Boolean) {
         val time = now()
         typedAt = time
+        hides = 0
         if (time - lastTyped < 2_000) return
         lastTyped = time
         worker.post {
@@ -497,6 +580,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 if (!power.isInteractive || keyguard.isKeyguardLocked) return@guarded
                 val front = resolveWindow(packages) ?: return@guarded
                 front.root.release()
+                if (writes && gate.state == KeyboardGate.State.FREE) restedIn = null
                 cycle.typing()
                 accept(front.key, Change.KEY, time)
             }
@@ -508,11 +592,16 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         protect("화면 키보드") {
             if (gate.state == KeyboardGate.State.FREE) return@protect
             val following = now() < followUntil
-            watch(if (following) FOLLOW else 1_000L) // First, so an error below cannot end the watch with the keyboard still allowed.
+            val open = gate.state == KeyboardGate.State.OPEN
+            // A keyboard that the user closed must not be allowed any longer than it takes to see that.
+            watch(if (open) OPEN_LOOK else if (following) FOLLOW else 1_000L) // First, so an error below cannot end the watch with the keyboard still allowed.
             // Leaving the app or moving the box changes the window list. Reading the apps can wait until then.
             val marks = windowMarks()
-            if (gate.state == KeyboardGate.State.HELD && !following && !mayReturn && misses == 0 &&
-                marks == seenWindows && ++skipped < 5) return@protect
+            if (!following && misses == 0 && marks == seenWindows && (open || !unsure && !showing()) && ++skipped < if (open) 50 else 5) {
+                closeIfDone()
+                if (sent) lowerSent()
+                return@protect
+            }
             seenWindows = marks
             skipped = 0
             var owner: String? = null
@@ -527,14 +616,12 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             closeIfDone()
             if (sent) lowerSent()
             checkTold()
-            settleReturn()
+            if (owner != null) putDown()
             if (gate.state == KeyboardGate.State.HELD &&
                 (keyboardShownByAndroid() != false || accessibility.isTouchExplorationEnabled)
             ) return@protect releaseKeyboard()
             if (front == null) removeLayer() else {
                 refreshBox(front.key)
-                if (gate.state == KeyboardGate.State.OPEN && showing())
-                    messageBox?.let { boxBottom = minOf(boxBottom, it.second.bottom) }
                 placeLayer(front.key)
             }
         }
@@ -593,47 +680,63 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         misses = 0
         seenWindows = null
         gate.hold()
+        // A closed keyboard stays closed after a look at another app or the notifications.
+        if (current != null && current == restedIn) gate.rest()
         watch()
     }
 
-    private fun keyboardHeight(): Int {
-        val bounds = Rect()
-        return windows.orEmpty().filter { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }.maxOfOrNull {
-            it.getBoundsInScreen(bounds)
-            bounds.height()
+    /** Without the round button that Gboard floats far above its thin bar. */
+    private fun keyboardHeight(): Int = windows.orEmpty().filter { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        .maxOfOrNull { window ->
+            val bounds = Rect().also(window::getBoundsInScreen)
+            if (Build.VERSION.SDK_INT < 30) return@maxOfOrNull bounds.height()
+            val parts = RegionIterator(Region().also(window::getRegionInScreen))
+            val part = Rect()
+            val wide = Rect()
+            while (parts.next(part)) if (part.width() >= minOf(bounds.width(), fullHeight())) wide.union(part)
+            wide.height()
         } ?: 0
-    }
 
-    private fun fullHeight() = minOf(screenBounds().height / 6, (120 * resources.displayMetrics.density).toInt())
+    /** A thin bar takes up to a sixth of a phone held sideways. */
+    private fun fullHeight(): Int {
+        val dp = resources.displayMetrics.density
+        return (screenBounds().height / 6).coerceIn((90 * dp).toInt(), (120 * dp).toInt())
+    }
 
     /** Beside a physical keyboard some leave only a thin bar, which does not count. */
     private fun showing() = keyboardHeight() >= fullHeight()
 
     /** Android undoes this by itself if the service disconnects or dies. */
-    private fun raiseKeyboard(): Boolean {
-        if (softKeyboardController.showMode != SHOW_MODE_AUTO) return false
+    private fun raiseKeyboard(): Boolean = synchronized(modeLock) {
+        stopHiding()
+        if (softKeyboardController.showMode != SHOW_MODE_AUTO) return@synchronized false
         // First, as the change also turns on the Android setting that the app shows a hint about.
         updatePrefs.edit().putBoolean(RAISED, true).apply()
         if (!softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)) {
             updatePrefs.edit().remove(RAISED).apply()
-            return false
+            return@synchronized false
         }
+        hides = 0
+        restedIn = null
         mayReturn = false
         unsure = false
-        boxBottom = Int.MAX_VALUE
         sent = false
         lostAt = 0L
         raisedAt = now()
         gate.open(raisedAt)
         follow()
-        return true
+        true
     }
 
     private fun lowerKeyboard() {
         if (gate.state != KeyboardGate.State.OPEN) return
-        gate.hold()
-        sent = false
         val up = showing()
+        // Closed already, by the user or the app. Its app does not know yet that it must stay down.
+        val closed = gate.seen && !up
+        gate.hold()
+        if (closed) restBox()
+        sent = false
+        loweredUp = up
         mayReturn = !up && (Build.VERSION.SDK_INT >= 30 || usesGboard())
         loweredAt = now()
         unsure = up && (Build.VERSION.SDK_INT >= 30 || usesGboard())
@@ -643,7 +746,6 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         untold = mayReturn && Build.VERSION.SDK_INT >= 30
         worker.removeCallbacks(settled)
         worker.postDelayed(settled, NEWS_WAIT)
-        if (mayReturn && usesGboard()) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
         follow()
         // The page changes size, which may drop the focus. A check that is due soon would only move back.
         worker.postDelayed({ if (cycle.due.let { it == null || it > now() + 400 }) wakeForeground() }, 700L)
@@ -660,37 +762,16 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
 
     /** Android undoes a raise by itself, except when the phone restarts during one. */
     private fun undoRaise() {
-        if (!updatePrefs.getBoolean(RAISED, false)) return
-        // Setting it again first makes Android restore the user's own choice, not the changed one.
-        softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
-        if (softKeyboardController.setShowMode(SHOW_MODE_AUTO)) updatePrefs.edit().remove(RAISED).apply()
+        for ((mark, mode) in listOf(RAISED to SHOW_MODE_IGNORE_HARD_KEYBOARD, HIDING to SHOW_MODE_HIDDEN)) {
+            if (!updatePrefs.getBoolean(mark, false)) continue
+            // Setting it again first makes Android restore the user's own choice, not the changed one.
+            softKeyboardController.setShowMode(mode)
+            if (softKeyboardController.setShowMode(SHOW_MODE_AUTO)) updatePrefs.edit().remove(mark).apply()
+        }
     }
 
     private fun usesGboard() = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
         ?.startsWith("com.google.android.inputmethod.latin/") == true
-
-    /** Gboard closed by the user opens fully at the next physical key. Ask for it now, so that it
-     * settles into its small form before any typing. An app that closed it to show its own emoji or
-     * attachment panel leaves the box where it was, and a click there would close the panel. So the
-     * box must have come down, twice in a row, as it may drop for a moment before a panel opens. */
-    private fun returnNow(tries: Int = 4, down: Int = 0) {
-        if (!mayReturn || gate.state != KeyboardGate.State.HELD || typing()) return
-        var came = 0
-        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
-        try {
-            if (messageBox?.first?.owns(node) != true || !node.inputCandidate()) return
-            val field = node.field()
-            if (!field.strong || field.search || field.password) return
-            if (boxBottom != Int.MAX_VALUE && field.bottom - boxBottom >= fullHeight()) came = down + 1
-            if (came == 2) {
-                node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                return
-            }
-        } finally {
-            node.release()
-        }
-        if (tries > 1) worker.postDelayed({ protect("화면 키보드") { returnNow(tries - 1, came) } }, 200L)
-    }
 
     private var untold = false
     private val settled = Runnable {
@@ -707,7 +788,6 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         if (!unsure || gate.state != KeyboardGate.State.HELD) return
         val height = keyboardHeight()
         if (height == 0) {
-            if (!mayReturn && usesGboard()) worker.postDelayed({ protect("화면 키보드") { returnNow() } }, 150L)
             mayReturn = true
         } else if (height < fullHeight()) {
             unsure = false
@@ -719,31 +799,82 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
      * while it is hidden. Until then it would still come up fully as soon as the box has the focus
      * again, and Gboard also later. Repeating the change once it is asked to come up stops that. */
     private fun tellAgain() = protect("화면 키보드") {
-        if (mayReturn && gate.state == KeyboardGate.State.HELD && !typing()) {
-            if (keyboardHeight() > 0) untold = false // It hears of this one at once.
-            softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
-            softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+        synchronized(modeLock) {
+            if (mayReturn && gate.state == KeyboardGate.State.HELD && !hiding && !typing()) {
+                if (keyboardHeight() > 0) untold = false // It hears of this one at once.
+                softKeyboardController.setShowMode(SHOW_MODE_IGNORE_HARD_KEYBOARD)
+                softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+            }
         }
     }
 
-    /** It came up fully all the same. Only once, as the user may also open it from its own bar. */
-    private fun settleReturn() {
-        if (!mayReturn || gate.state != KeyboardGate.State.HELD || typing() || !showing()) return
+    /** It came up although no finger asked for it. Android's own setting does not stop every keyboard
+     * app: Gboard opens fully until the first physical key, and one that was not told yet does too.
+     * Hiding it for a moment works with all of them. It must not last, as Gboard holds back physical
+     * typing meanwhile. The box then rests, or giving it the focus back would start all over. */
+    private fun putDown() = synchronized(modeLock) {
+        if (gate.state != KeyboardGate.State.HELD || hiding || !showing()) return@synchronized
+        if (typing()) return@synchronized follow()
+        if (loweredUp && now() - loweredAt < CLOSING) return@synchronized // On its way down.
+        // If it comes back every time, it would only flicker. Then it may stay until the next touch or key.
+        if (now() - hidAt >= 10_000L) hides = 0
+        hidAt = now()
+        if (hides == 2) return@synchronized
         tellAgain()
         mayReturn = false
         unsure = false
+        if (softKeyboardController.showMode != SHOW_MODE_AUTO) return@synchronized
+        updatePrefs.edit().putBoolean(HIDING, true).apply()
+        hiding = true
         follow()
+        // A key that came just now did not see that, and the keyboard app would hold it back.
+        if (typing() || !softKeyboardController.setShowMode(SHOW_MODE_HIDDEN)) {
+            stopHiding()
+            return@synchronized
+        }
+        hides++
+        restBox()
+        worker.postDelayed(unhide, HIDE)
+    }
+
+    private fun restBox() {
+        gate.rest()
+        restedIn = messageBox?.first ?: current
+    }
+
+    private val unhide = Runnable { stopHiding() }
+
+    /** True if the keyboard was being hidden. A key press also calls this, from the main thread. */
+    private fun stopHiding(): Boolean {
+        if (!hiding) return false
+        synchronized(modeLock) {
+            if (!hiding) return false
+            protect("화면 키보드") {
+                if (softKeyboardController.showMode == SHOW_MODE_HIDDEN) softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+                if (softKeyboardController.showMode != SHOW_MODE_HIDDEN) updatePrefs.edit().remove(HIDING).apply()
+            }
+            hiding = false
+        }
+        worker.removeCallbacks(unhide)
+        return true
     }
 
     /** The keyboard raised by a touch was closed, by the user or by the app. */
     private fun closeIfDone() {
         if (gate.state != KeyboardGate.State.OPEN || typing()) return
-        if (gate.closed(now(), showing())) lowerKeyboard()
-        else if (gate.leaving) watch(KeyboardGate.GONE)
+        readAfresh()
+        val up = showing()
+        if (!up && now() - turnedAt < 1_500L) return // Turning the phone takes it away for a moment.
+        if (gate.closed(now(), up)) {
+            lowerKeyboard()
+            loweredUp = false // If it is up, then not on its way down.
+        } else if (gate.leaving) watch(KeyboardGate.GONE)
     }
 
     private fun releaseKeyboard() {
+        stopHiding()
         protect("화면 키보드") { lowerKeyboard() }
+        hides = 0
         gate.free()
         worker.removeCallbacks(watchKeyboard)
         removeLayer()
@@ -942,7 +1073,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
      * left out unless the box is surely what lies there. It would also move the cursor, so no key
      * may have been pressed since the touch. */
     private fun nudge(key: WindowKey, touch: BoxTouch, from: BoxBounds?, keys: Long, step: Int = 0, tapped: Boolean = false) {
-        if (!gate.rising(now()) || showing() || !available(key)) return
+        val up = showing()
+        gate.closed(now(), up) // Once seen, a keyboard that goes was closed, and is not asked for again.
+        if (up || !gate.rising(now()) || !available(key)) return
         var done = tapped
         if (step > 0 && keyboardHeight() > 0) {
             // Gboard settled on its thin bar before it was allowed more. Repeating the change
@@ -1051,6 +1184,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                     return stopped("화면 탐색 중 변경")
                 actions.focusedField()?.let { remember(key, it) }
                 if (sending) {
+                    sentAt = now()
                     val result = if (prior != null && pressed) actions.outcome(prior)
                         else actions.send(memory[key], prior) { session.get() == command.stamp }
                     val failure = prior != null && !prior.clickAccepted && prior.target.method != SendMatch.IME
@@ -1177,6 +1311,16 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         retryMissing = true
         scheduledRevision = revision.get()
         cycle.event(hint, change, time)
+        // A keyboard that comes up pushes the app about, which is the first sign of it.
+        if (gate.state == KeyboardGate.State.HELD && now() - lookedAt >= FOLLOW) {
+            lookedAt = now()
+            if (showing()) watch(0)
+        }
+        // Turning the phone or raising the keyboard may take both away for a moment.
+        if (change == Change.FOCUS && gate.state == KeyboardGate.State.OPEN && now() - turnedAt >= 1_500L && now() - raisedAt >= 1_000L) {
+            readAfresh()
+            gate.focused(now(), showing())
+        }
         if (change == Change.FOCUS || change == Change.KEY) rememberFocused(key)
         // Content events reach the same call in inspect().
         if (change != Change.CONTENT && touchOnly && attached && gate.state == KeyboardGate.State.FREE) {
@@ -1247,6 +1391,68 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
         lostAt = 0L
         placeLayer(key)
         cycle.focused()
+        if (unwatched()) {
+            gate.wake()
+            restedIn = null
+            lookForKeyboard()
+            // It may also still come up. A page that changes all the time must not put this off.
+            if (!lookPending) lookPending = worker.postDelayed(lookUp, 600L)
+        }
+    }
+
+    /** Nothing is raised or hidden here, as the option for touches is off, or Android's own setting
+     * for the on-screen keyboard is on. Yet a closed keyboard must not come back by itself. Only the
+     * keys give the box its focus back. */
+    private fun unwatched() = gate.state == KeyboardGate.State.FREE && attached &&
+        options.shouldFilter(packages.isNotEmpty(), keyboardOnly, attached, touchOnly)
+
+    private val lookUp: Runnable = Runnable {
+        lookPending = false
+        guarded {
+            val front = (if (unwatched()) current?.let { resolveWindow(packages, it) } else null) ?: return@guarded
+            front.root.release()
+            if (front.key != current) return@guarded
+            lookForKeyboard()
+            if (wasUp != null && goneSince != 0L && !lookPending) lookPending = worker.postDelayed(lookUp, 3_000L)
+        }
+    }
+
+    private fun lookForKeyboard() {
+        if (showing()) {
+            wasUp = current
+            goneSince = 0L
+        } else if (goneSince == 0L) goneSince = now()
+        else if (now() - goneSince >= 2_500) wasUp = null // Closed, and the box kept the focus.
+    }
+
+    /** True if the keyboard may be on its way down. */
+    private fun restUnwatched(key: WindowKey): Boolean {
+        if (!unwatched()) return false
+        if (key == restedIn) gate.rest(unwatched = true)
+        if (wasUp != key) return false
+        // Sending may take the focus and the keyboard away, and letters need the box at once.
+        if (now() - sentAt < 2_500 || typing()) {
+            wasUp = null
+            return false
+        }
+        if (showing()) {
+            if (lostAt == 0L) lostAt = now()
+            return now() - lostAt < 600
+        }
+        if (now() - turnedAt < 1_500L) return true
+        wasUp = null
+        gate.rest(unwatched = true)
+        restedIn = key
+        return false
+    }
+
+    /** A touch must still find the box. */
+    private fun leaveResting(key: WindowKey) {
+        lastBox?.let { aim(key, it.field()) }
+        placeLayer(key)
+        pendingVerification = null
+        Diagnostics.checked("화면 키보드를 닫아 입력칸을 쉬게 둠")
+        cycle.pause()
     }
 
     private fun inspect(hint: WindowKey, ticket: Long) {
@@ -1291,6 +1497,9 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (!root.refresh()) return waitForInput("화면 갱신 중")
             if (scan.checkFocus()) return foundFocus(key, scan.remembered)
             if (gate.rising(now())) return waitForInput("입력란 터치 후 대기 중")
+            if (restUnwatched(key)) return lookAgain(key)
+            val rests = gate.resting && key == restedIn
+            if (rests && boxRemains(key)) return leaveResting(key)
             var read = false
             if (gate.state == KeyboardGate.State.OPEN) {
                 // A web page may report no focus for a moment while the keyboard resizes it.
@@ -1340,6 +1549,7 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
             if (!node.stillInput(key, field)) return waitForInput("입력칸 변경 중", true)
             if (node.isFocused) return foundFocus(key, node.field())
             if (scan.checkFocus()) return foundFocus(key, scan.remembered)
+            if (rests) return leaveResting(key)
             val parent = if (cycle.needsParent(field) && node.strongInput()) node.inputParent(key, field) else null
             try {
                 val canTap = node.strongInput() && !node.isPassword && scan.clearCenter(field) &&
@@ -1447,6 +1657,8 @@ class KeeperService : AccessibilityService(), InputManager.InputDeviceListener {
                 pendingVerification = null
                 memory.clear()
                 messageBox = null
+                wasUp = null
+                lookPending = false
                 lastBox?.release()
                 lastBox = null
                 if (untold || unsure) worker.postDelayed(settled, NEWS_WAIT)

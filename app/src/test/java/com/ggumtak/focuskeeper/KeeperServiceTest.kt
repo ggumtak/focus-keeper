@@ -78,9 +78,15 @@ class NodeShadow : ShadowAccessibilityNodeInfo() {
 /** Counts how often the way the keyboard shows is set. */
 @Implements(AccessibilityService.SoftKeyboardController::class)
 class ModeShadow : ShadowSoftKeyboardController() {
-    @Implementation public override fun setShowMode(showMode: Int): Boolean = super.setShowMode(showMode).also { changes++ }
+    @Implementation public override fun setShowMode(showMode: Int): Boolean = super.setShowMode(showMode).also {
+        changes++
+        onChange(showMode)
+    }
 
-    companion object { var changes = 0 }
+    companion object {
+        var changes = 0
+        var onChange: (Int) -> Unit = {}
+    }
 }
 
 /** Views have no window here, so this takes what the layer tells Android about its hole. */
@@ -139,6 +145,7 @@ class KeeperServiceTest {
     private fun show(vararg children: AccessibilityNodeInfo, popup: Rect? = null, keyboard: Int = 0) {
         FocusShadow.focused = null
         if (!::service.isInitialized) {
+            ModeShadow.onChange = {}
             service = Robolectric.buildService(KeeperService::class.java).get()
             later(60_000) // The clock starts at zero, where every "last time" would be just now.
         }
@@ -156,7 +163,7 @@ class KeeperServiceTest {
         set("packages", setOf(app))
         set("attached", true)
         set("current", key)
-        if (gate.state == KeyboardGate.State.FREE) gate.hold()
+        if (gate.state == KeyboardGate.State.FREE && get("touchOnly") && service.keyboardShownByAndroid() == false) gate.hold()
     }
 
     private fun lastTouch() = Diagnostics.javaClass.getDeclaredField("touch").apply { isAccessible = true }.get(Diagnostics).toString()
@@ -246,28 +253,350 @@ class KeeperServiceTest {
         assertEquals(before, gestures)
     }
 
-    @Test fun anAppPanelIsNotClosedByTheGboardWorkaround() {
-        val clicks = mutableListOf<Int>()
-        fun lowered(top: Int, ime: String): Int {
-            clicks.clear()
-            Settings.Secure.putString(service.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD, ime)
-            val field = node(Rect(20, top, 380, top + 60), "android.widget.EditText", edit = true, focus = true)
-            shadowOf(field).setOnPerformActionListener { action, _ -> clicks += action; true }
-            show(field)
-            FocusShadow.focused = field
-            set("messageBox", key to Field(null, 20, 400, 380, 460))
-            set("boxBottom", 460)
-            set("typedAt", 0L)
-            gate.open(SystemClock.uptimeMillis())
-            call("lowerKeyboard")
-            later(690)
-            return clicks.count { it == AccessibilityNodeInfo.ACTION_CLICK }
+    /** A chat like the one that kept opening the keyboard: its box loses the focus when the keyboard
+     * closes, and asks for the keyboard whenever it gets the focus. */
+    private inner class LoopingChat {
+        var ups = 0
+        var asked = 0
+        val up get() = FocusShadow.shown().any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+
+        init {
+            drop()
+            set("typedAt", -60_000L)
+            ModeShadow.onChange = { if (it == SHOW_MODE_HIDDEN) drop() }
         }
+
+        private fun field(focus: Boolean): AccessibilityNodeInfo = node(boxRect, "android.widget.EditText", edit = true, focus = focus).apply {
+            shadowOf(this).setOnPerformActionListener { action, _ ->
+                if (action == AccessibilityNodeInfo.ACTION_FOCUS || action == AccessibilityNodeInfo.ACTION_CLICK) { asked++; focus() }
+                true
+            }
+        }
+
+        private fun place(focus: Boolean, keyboard: Int) {
+            val box = field(focus)
+            show(box, keyboard = keyboard)
+            if (focus) FocusShadow.focused = box
+            set("messageBox", key to box.field())
+            set("lastBox", box)
+        }
+
+        fun focus() { if (!up) ups++; place(true, 900) }
+        fun drop() = place(false, 0)
+        fun noKeyboard() = place(true, 0)
+
+        /** The page changes all the time, as an answer that is being written does. */
+        fun run(ms: Long) = repeat((ms / 250).toInt()) {
+            Diagnostics.attempts.count(Long.MAX_VALUE) // The limit per minute would hide a loop.
+            call("accept", key, Change.CONTENT, SystemClock.uptimeMillis())
+            later(250)
+        }
+
+        fun touch() {
+            assertEquals(true, call("raiseKeyboard"))
+            focus()
+            run(1_000)
+            assertEquals(KeyboardGate.State.OPEN, gate.state)
+            assertTrue(up)
+        }
+    }
+
+    @Test fun aClosedKeyboardStaysClosedInAnAppThatAsksForItOnFocus() {
         show(box())
-        val gboard = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME"
-        assertEquals(1, lowered(700, gboard)) // The user closed it and the box came down.
-        assertEquals(0, lowered(400, gboard)) // The app put a panel in its place.
-        assertEquals(0, lowered(700, "com.samsung.android.honeyboard/.service.HoneyBoardService"))
+        val chat = LoopingChat()
+        for (round in 1..3) {
+            chat.touch()
+            chat.ups = 0
+            chat.asked = 0
+            chat.drop() // The user closes it.
+            chat.run(20_000)
+            assertEquals("$round", 0, chat.ups)
+            assertEquals("$round", 0, chat.asked)
+            assertEquals(KeyboardGate.State.HELD, gate.state)
+            assertEquals(SHOW_MODE_AUTO, mode)
+            assertFalse(service.updatePrefs.contains(RAISED))
+        }
+    }
+
+    @Test fun aKeyboardThatNobodyTouchedForIsTakenDownOnce() {
+        show(box())
+        val chat = LoopingChat()
+        chat.focus() // By the app itself.
+        chat.run(3_000)
+        assertFalse(chat.up)
+        assertEquals(1, chat.ups)
+        assertEquals(SHOW_MODE_AUTO, mode) // Hidden only for a moment, or Gboard would hold back the letters.
+        assertFalse(service.updatePrefs.contains(HIDING))
+        chat.run(20_000)
+        assertEquals(1, chat.ups)
+        assertEquals(0, chat.asked)
+        // A touch is still followed.
+        chat.touch()
+    }
+
+    @Test fun theNextKeyGivesTheBoxTheFocusBack() {
+        show(box())
+        val chat = LoopingChat()
+        chat.touch()
+        chat.drop()
+        chat.run(2_000)
+        chat.asked = 0
+        // The first key waits. The looper of this test is the one it waits for.
+        assertTrue(waited(down(KeyEvent.KEYCODE_A)) in 300..480)
+        assertFalse(gate.resting)
+        later(1)
+        assertEquals(1, chat.asked)
+        assertTrue(waited(down(KeyEvent.KEYCODE_B)) < 200)
+        // It stays while typing, as the letters would be lost with the focus.
+        val before = ModeShadow.changes
+        repeat(5) { later(500); set("typedAt", SystemClock.uptimeMillis()) }
+        assertTrue(chat.up)
+        assertEquals(before, ModeShadow.changes)
+        chat.run(4_000)
+        assertFalse(chat.up)
+        assertEquals(1, chat.asked)
+    }
+
+    @Test fun keysThatWriteNothingLeaveTheBoxResting() {
+        show(box())
+        val chat = LoopingChat()
+        chat.touch()
+        chat.drop()
+        chat.run(2_000)
+        assertTrue(gate.resting)
+        for (event in listOf(down(KeyEvent.KEYCODE_PAGE_DOWN), down(KeyEvent.KEYCODE_DPAD_UP, KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON),
+            down(KeyEvent.KEYCODE_SHIFT_LEFT))) call("handleKey", event)
+        assertTrue(gate.resting)
+    }
+
+    /** Nothing raises or hides the keyboard with the option for touches off, or Android's own one on. */
+    @Test fun aClosedKeyboardStaysClosedWithoutTheOptionForTouches() {
+        show(box())
+        val chat = LoopingChat()
+        for ((touches, android) in listOf(false to 0, true to 1, false to 1)) {
+            Settings.Secure.putInt(service.contentResolver, "show_ime_with_hard_keyboard", android)
+            set("touchOnly", touches)
+            gate.free()
+            for (round in 1..3) {
+                val name = "$touches $android $round"
+                chat.focus()
+                chat.run(2_000)
+                assertTrue(name, chat.up)
+                chat.ups = 0
+                chat.asked = 0
+                chat.drop()
+                chat.run(20_000)
+                assertEquals(name, 0, chat.ups)
+                assertEquals(name, 0, chat.asked)
+                assertEquals(name, KeyboardGate.State.FREE, gate.state)
+            }
+            // The next letter asks for the box.
+            waited(down(KeyEvent.KEYCODE_A))
+            later(1)
+            assertEquals(1, chat.asked)
+        }
+    }
+
+    /** Without a keyboard that was closed, the focus comes back by itself as ever. */
+    @Test fun aLostFocusComesBackWithoutTheOptionForTouches() {
+        show(box())
+        val chat = LoopingChat()
+        set("touchOnly", false)
+        gate.free()
+        chat.focus()
+        chat.noKeyboard()
+        chat.run(2_000)
+        chat.asked = 0
+        chat.drop()
+        chat.run(3_000)
+        assertTrue(chat.asked > 0)
+    }
+
+    /** The app may drop the focus and the keyboard on sending, or a letter may come right after that. */
+    @Test fun sendingAndTypingGiveTheFocusBackWithoutTheOptionForTouches() {
+        show(box())
+        val chat = LoopingChat()
+        set("touchOnly", false)
+        gate.free()
+        for (time in listOf("sentAt", "typedAt")) {
+            chat.focus()
+            chat.run(4_000)
+            chat.asked = 0
+            set(time, SystemClock.uptimeMillis())
+            chat.drop()
+            chat.run(3_000)
+            assertTrue(time, chat.asked > 0)
+            assertFalse(time, gate.resting)
+        }
+    }
+
+    /** Screen off and settings drop all that waits, and so the look at the keyboard too. */
+    @Test fun aLookThatWasDroppedIsMadeAgain() {
+        show(box())
+        val chat = LoopingChat()
+        set("touchOnly", false)
+        gate.free()
+        chat.focus()
+        set("lookPending", true)
+        call("cancelPending")
+        later(50)
+        assertFalse(get("lookPending"))
+    }
+
+    @Test fun copyingInAnotherAppKeepsTheRest() {
+        show(box())
+        val chat = LoopingChat()
+        chat.touch()
+        chat.drop()
+        chat.run(2_000)
+        val rested = get<Any?>("restedIn")
+        assertTrue(rested != null)
+        gate.free()
+        call("typed", false)
+        later(50)
+        assertEquals(rested, get<Any?>("restedIn"))
+    }
+
+    /** Giving the box the focus would drop what is selected in the chat. */
+    @Test fun copyingLeavesTheBoxResting() {
+        show(box())
+        val chat = LoopingChat()
+        chat.touch()
+        chat.drop()
+        chat.run(2_000)
+        val ctrl = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        call("handleKey", down(KeyEvent.KEYCODE_C, ctrl))
+        assertTrue(gate.resting)
+        call("handleKey", down(KeyEvent.KEYCODE_V, ctrl))
+        assertFalse(gate.resting)
+    }
+
+    @Test fun aClosedKeyboardStaysClosedAfterALookElsewhere() {
+        show(box())
+        val chat = LoopingChat()
+        for (leave in listOf("releaseKeyboard", "cancelPending")) {
+            chat.touch()
+            chat.drop()
+            chat.run(2_000)
+            chat.ups = 0
+            call(leave)
+            later(1)
+            assertEquals(KeyboardGate.State.FREE, gate.state)
+            set("current", key)
+            call("guardKeyboard")
+            assertTrue(leave, gate.resting)
+            chat.run(20_000)
+            assertEquals(leave, 0, chat.ups)
+        }
+        // Another window starts as usual.
+        call("releaseKeyboard")
+        set("current", WindowKey(app, 5))
+        call("guardKeyboard")
+        assertFalse(gate.resting)
+    }
+
+    @Test fun aKeyboardThatAlwaysComesBackIsNotHiddenForever() {
+        show(box())
+        val chat = LoopingChat()
+        ModeShadow.onChange = { if (it == SHOW_MODE_AUTO) chat.focus() else if (it == SHOW_MODE_HIDDEN) chat.drop() }
+        chat.focus()
+        chat.run(3_000)
+        val before = ModeShadow.changes
+        chat.run(60_000)
+        assertTrue("${ModeShadow.changes - before}", ModeShadow.changes - before <= 6)
+        val settled = ModeShadow.changes
+        chat.run(30_000)
+        assertEquals(settled, ModeShadow.changes)
+        assertTrue(chat.up)
+    }
+
+    @Test fun deletingCountsAsTyping() {
+        show(box())
+        val chat = LoopingChat()
+        chat.focus()
+        repeat(20) {
+            call("handleKey", down(KeyEvent.KEYCODE_DEL, repeat = it))
+            call("accept", key, Change.CONTENT, SystemClock.uptimeMillis())
+            later(250)
+        }
+        assertTrue(chat.up)
+        chat.run(4_000)
+        assertFalse(chat.up)
+    }
+
+    @Test fun turningThePhoneIsNoClosing() {
+        show(box())
+        val chat = LoopingChat()
+        chat.touch()
+        service.onConfigurationChanged(service.resources.configuration)
+        screen(0)
+        later(500)
+        call("accept", key, Change.FOCUS, SystemClock.uptimeMillis()) // The app starts anew.
+        later(500)
+        assertEquals(KeyboardGate.State.OPEN, gate.state)
+        screen(900)
+        later(2_000)
+        assertEquals(KeyboardGate.State.OPEN, gate.state)
+        screen(0)
+        later(600)
+        assertEquals(KeyboardGate.State.HELD, gate.state)
+    }
+
+    @Test fun aKeyGoesToTheSearchBoxTheUserMovedTo() {
+        show(box())
+        val chat = LoopingChat()
+        chat.touch()
+        chat.drop()
+        chat.run(2_000)
+        chat.asked = 0
+        FocusShadow.focused = node(Rect(20, 40, 380, 100), "android.widget.EditText", edit = true, focus = true)
+        waited(down(KeyEvent.KEYCODE_A))
+        later(1)
+        assertEquals(0, chat.asked)
+    }
+
+    @Test fun aKeyEndsTheHidingAtOnce() {
+        show(box())
+        val chat = LoopingChat()
+        chat.focus()
+        for (i in 1..20) { if (mode == SHOW_MODE_HIDDEN) break; call("accept", key, Change.CONTENT, SystemClock.uptimeMillis()); later(50) }
+        assertEquals(SHOW_MODE_HIDDEN, mode)
+        assertTrue(service.updatePrefs.contains(HIDING))
+        waited(down(KeyEvent.KEYCODE_A))
+        assertEquals(SHOW_MODE_AUTO, mode)
+        assertFalse(service.updatePrefs.contains(HIDING))
+    }
+
+    /** The phone restarted while the keyboard was hidden or allowed. */
+    @Test fun whatWasSetBeforeARestartIsUndone() {
+        show(box())
+        for ((mark, before) in listOf(RAISED to SHOW_MODE_IGNORE_HARD_KEYBOARD, HIDING to SHOW_MODE_HIDDEN)) {
+            service.updatePrefs.edit().putBoolean(mark, true).commit()
+            service.softKeyboardController.setShowMode(before)
+            call("undoRaise")
+            assertEquals(mark, SHOW_MODE_AUTO, mode)
+            assertFalse(mark, service.updatePrefs.contains(mark))
+        }
+    }
+
+    /** Gboard's round button floats far above its thin bar. */
+    @Test @Config(sdk = [30, 35]) fun aFloatingButtonIsNoKeyboard() {
+        show(box(), keyboard = 60)
+        val shown = FocusShadow.shown
+        fun height(vararg more: Rect): Int {
+            FocusShadow.shown = { shown().onEach { window ->
+                if (window.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) return@onEach
+                val region = Region(0, 831, 411, 891)
+                more.forEach { region.op(it, Region.Op.UNION) }
+                shadowOf(window).setBoundsInScreen(region.bounds)
+                ReflectionHelpers.callInstanceMethod<Unit>(window, "setRegionInScreen", ClassParameter.from(Region::class.java, region))
+            } }
+            return call("keyboardHeight") as Int
+        }
+        assertEquals(60, height())
+        assertEquals(60, height(Rect(8, 400, 64, 456)))
+        assertEquals(360, height(Rect(0, 531, 411, 831)))
+        assertEquals(360, height(Rect(0, 531, 411, 831), Rect(8, 400, 64, 456)))
     }
 
     @Test fun aRefusalIsShownAndLeavesNothingBehind() {
@@ -1140,13 +1469,11 @@ class KeeperServiceTest {
     }
 
     /** The app may hide the keyboard right after sending, before the keyboard app hears of the change. */
-    @Test fun aKeyboardHiddenTooSoonIsWatchedUntilItIsKnownToHaveHeard() {
-        fun look(keyboard: Int) { screen(keyboard); set("typedAt", -60_000L); call("follow"); later(1_000) }
-        var clicked = 0
-        fun lowered(ime: String) {
-            clicked = 0
+    @Test fun aKeyboardThatComesBackAfterLoweringIsTakenDown() {
+        fun look(keyboard: Int) { screen(keyboard); set("typedAt", -60_000L); call("follow"); later(1_300) }
+        show(box())
+        for (ime in listOf(gboard, "com.other/.Keyboard")) for (gone in listOf(true, false)) {
             val field = node(boxRect, "android.widget.EditText", edit = true, focus = true)
-            shadowOf(field).setOnPerformActionListener { action, _ -> if (action == AccessibilityNodeInfo.ACTION_CLICK) clicked++; true }
             show(field)
             FocusShadow.focused = field
             set("messageBox", key to field.field())
@@ -1156,57 +1483,20 @@ class KeeperServiceTest {
             set("typedAt", -60_000L)
             assertEquals(true, call("raiseKeyboard"))
             screen(900)
-            set("boxBottom", 460) // As high as the keyboard had pushed it.
             call("lowerKeyboard")
-            assertFalse(get<Boolean>("mayReturn")) // It is still on its way down.
-            look(900)
-            assertFalse(get<Boolean>("mayReturn"))
-        }
-        // It was gone and back between two looks.
-        lowered(gboard)
-        val back = ModeShadow.changes
-        look(900)
-        assertEquals(back + 2, ModeShadow.changes)
-        look(900) // Only once.
-        assertEquals(back + 2, ModeShadow.changes)
-        // The chat was left meanwhile, and the user opened it from the bar right after coming back.
-        lowered(gboard)
-        val left = ModeShadow.changes
-        gate.free()
-        worker().removeCallbacksAndMessages(null) // Nothing looks at the chat meanwhile.
-        later(20_000)
-        gate.hold()
-        look(900)
-        assertEquals(left, ModeShadow.changes)
-        for (ime in listOf(gboard, "com.other/.Keyboard")) {
-            lowered(ime)
             val before = ModeShadow.changes
+            call("putDown")
+            assertEquals(before, ModeShadow.changes) // It is still on its way down.
+            if (gone) look(0)
+            look(60) // Its bar, which is no keyboard.
+            assertEquals("$ime $gone", before, ModeShadow.changes)
+            screen(900)
+            call("follow")
+            later(300)
+            assertEquals("$ime $gone", SHOW_MODE_HIDDEN, mode)
             look(0)
-            assertEquals(before, ModeShadow.changes)
-            // Gboard would open at the next key, so it is asked for now.
-            assertEquals(ime == gboard, clicked > 0)
-            look(900) // It had not heard, and came up again.
-            assertEquals(ime, before + 2, ModeShadow.changes)
-            look(900) // Only once.
-            assertEquals(ime, before + 2, ModeShadow.changes)
-
-            for (gone in listOf(true, false)) {
-                lowered(ime)
-                if (gone) look(0)
-                look(60) // The bar, so it has heard. Whoever opens it from there wants it.
-                val told = ModeShadow.changes
-                look(900)
-                assertEquals("$ime $gone", told, ModeShadow.changes)
-            }
-
-            for (reset in listOf(false, true)) {
-                lowered(ime)
-                look(0)
-                if (reset) { call("cancelPending"); later(1); gate.hold() }
-                later(12_000) // Android has told it by now, but a hidden Gboard still comes up at the next key.
-                assertEquals("$ime $reset", ime == gboard, get<Boolean>("mayReturn"))
-                assertEquals("$ime $reset", ime == gboard, get<Boolean>("unsure"))
-            }
+            assertEquals("$ime $gone", SHOW_MODE_AUTO, mode)
+            assertTrue(gate.resting)
         }
     }
 
@@ -1229,12 +1519,13 @@ class KeeperServiceTest {
             assertEquals(true, call("raiseKeyboard"))
             call("lowerKeyboard") // It is hidden by now.
             later(wait)
-            // Whoever opens it much later in another keyboard app wants it.
             assertEquals("$ime $wait", ime == gboard || wait < 12_000, get<Boolean>("mayReturn"))
             show(box(), keyboard = 900)
             set("typedAt", 0L)
-            call("settleReturn")
-            assertFalse(get<Boolean>("mayReturn")) // Only once.
+            call("putDown")
+            assertFalse(get<Boolean>("mayReturn"))
+            assertEquals(SHOW_MODE_HIDDEN, mode)
+            later(1_000)
             assertEquals(SHOW_MODE_AUTO, mode)
             assertEquals(KeyboardGate.State.HELD, gate.state)
         }

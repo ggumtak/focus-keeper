@@ -28,19 +28,34 @@ internal data class BoxTouch(
 internal class KeyboardGate {
     enum class State { FREE, HELD, OPEN }
 
-    var state = State.FREE
+    @Volatile var state = State.FREE
         private set
     private var openedAt = 0L
-    private var seen = false
+    /** The keyboard of the last touch was on screen. */
+    var seen = false
+        private set
+    /** The keyboard was closed. Giving the box the focus back would bring it up again in many apps, so
+     * the box rests until a finger or a key asks for it. */
+    @Volatile var resting = false
+        private set
     private var goneAt = 0L
+    private var refocused = false
 
-    fun free() { state = State.FREE }
+    fun free() {
+        state = State.FREE
+        resting = false
+    }
+    /** [unwatched] without the option that only a touch opens the keyboard. */
+    fun rest(unwatched: Boolean = false) { resting = state == if (unwatched) State.FREE else State.HELD }
+    fun wake() { resting = false }
     fun hold() { state = State.HELD }
     fun open(now: Long) {
         state = State.OPEN
         openedAt = now
         seen = false
+        resting = false
         goneAt = 0L
+        refocused = false
     }
 
     /** True until the keyboard of the last touch has had time to appear. */
@@ -49,17 +64,27 @@ internal class KeyboardGate {
     /** Two looks, as a window list read in the middle of a change may miss the keyboard. */
     fun closed(now: Long, showing: Boolean): Boolean {
         if (state != State.OPEN) return false
+        // Closed, and the app opened it again together with the focus, all between two looks.
+        if (showing && goneAt != 0L && refocused) return true
         if (showing) seen = true
         if (showing || rising(now)) goneAt = 0L
         else if (goneAt == 0L) goneAt = now
+        if (goneAt == 0L) refocused = false
         return goneAt != 0L && now - goneAt >= GONE
+    }
+
+    /** A box of the app just got the focus. */
+    fun focused(now: Long, showing: Boolean) {
+        if (state != State.OPEN || !seen || showing && goneAt == 0L) return
+        if (goneAt == 0L) goneAt = now
+        refocused = true
     }
 
     val leaving get() = state == State.OPEN && goneAt != 0L
 
     companion object {
         const val RISE = 4_000L // A slow phone on a long page has needed more than 3 s.
-        const val GONE = 400L
+        const val GONE = 150L
     }
 }
 

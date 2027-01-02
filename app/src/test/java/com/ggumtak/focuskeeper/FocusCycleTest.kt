@@ -200,12 +200,53 @@ class FocusCycleTest {
         assertFalse(gate.closed(60_300, showing = true))
         assertFalse(gate.closed(60_600, showing = false))
         assertTrue(gate.leaving)
-        assertTrue(gate.closed(61_000, showing = false))
+        assertTrue(gate.closed(60_750, showing = false))
         gate.open(70_000)
         assertTrue(gate.rising(73_900))
         assertFalse(gate.closed(73_900, showing = false))
         assertFalse(gate.closed(74_000, showing = false))
         assertTrue(gate.closed(74_400, showing = false))
+    }
+
+    @Test fun aKeyboardThatTheAppOpensAgainAtOnceWasClosed() {
+        val gate = KeyboardGate()
+        gate.open(1_000)
+        gate.focused(1_100, showing = false) // The focus of the touch itself.
+        assertFalse(gate.closed(1_200, showing = true))
+        gate.focused(1_300, showing = true)
+        assertFalse(gate.closed(1_400, showing = true))
+        assertFalse(gate.closed(5_000, showing = false)) // One look missed it.
+        assertFalse(gate.closed(5_100, showing = true))
+        gate.focused(5_200, showing = true)
+        assertFalse(gate.closed(5_300, showing = true))
+        assertFalse(gate.closed(6_000, showing = false))
+        gate.focused(6_050, showing = true)
+        assertTrue(gate.closed(6_100, showing = true))
+        gate.open(7_000)
+        assertFalse(gate.closed(7_500, showing = true))
+        gate.focused(8_000, showing = false) // Seen only together with the focus.
+        assertTrue(gate.closed(8_100, showing = true))
+    }
+
+    @Test fun theBoxRestsOnlyUntilTheNextTouch() {
+        val gate = KeyboardGate()
+        gate.rest()
+        assertFalse(gate.resting) // Nothing is kept down.
+        gate.hold()
+        gate.rest()
+        assertTrue(gate.resting)
+        gate.open(1_000)
+        assertFalse(gate.resting)
+        gate.rest()
+        assertFalse(gate.resting)
+        gate.hold()
+        gate.rest()
+        gate.wake()
+        assertFalse(gate.resting)
+        gate.rest()
+        gate.free() // Another app is in front.
+        gate.hold()
+        assertFalse(gate.resting)
     }
 
     @Test fun anAppWithoutABoxIsNotReadAgainAndAgain() {
