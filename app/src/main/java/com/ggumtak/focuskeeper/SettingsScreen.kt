@@ -170,7 +170,7 @@ private fun ScrollSize(prefs: SharedPreferences) {
         Slider(
             value = size.toFloat(),
             onValueChange = { value ->
-                val next = (value / 10).roundToInt() * 10
+                val next = (value / 5).roundToInt() * 5
                 if (next != size) {
                     size = next
                     prefs.edit { putInt(SCROLL_SIZE, next) }
@@ -178,7 +178,7 @@ private fun ScrollSize(prefs: SharedPreferences) {
             },
             modifier = Modifier.semantics { contentDescription = "스크롤 거리" },
             valueRange = range.first.toFloat()..range.last.toFloat(),
-            steps = (range.last - range.first) / 10 - 1,
+            steps = (range.last - range.first) / 5 - 1,
         )
         Text(
             "조합 키 + ↑/↓에만 적용되고, 100%가 이전 버전과 같은 거리예요.",
