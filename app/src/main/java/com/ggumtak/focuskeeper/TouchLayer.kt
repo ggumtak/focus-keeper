@@ -28,18 +28,30 @@ internal data class BoxTouch(
 internal class KeyboardGate {
     enum class State { FREE, HELD, OPEN }
 
-    var state = State.FREE
+    @Volatile var state = State.FREE
         private set
     private var openedAt = 0L
-    private var seen = false
+    /** The keyboard of the last touch was on screen. */
+    var seen = false
+        private set
+    /** The keyboard was closed. Giving the box the focus back would bring it up again in many apps, so
+     * the box rests until a finger or a key asks for it. */
+    @Volatile var resting = false
+        private set
     private var goneAt = 0L
 
-    fun free() { state = State.FREE }
+    fun free() {
+        state = State.FREE
+        resting = false
+    }
+    fun rest() { resting = state == State.HELD }
+    fun wake() { resting = false }
     fun hold() { state = State.HELD }
     fun open(now: Long) {
         state = State.OPEN
         openedAt = now
         seen = false
+        resting = false
         goneAt = 0L
     }
 
@@ -59,7 +71,7 @@ internal class KeyboardGate {
 
     companion object {
         const val RISE = 4_000L // A slow phone on a long page has needed more than 3 s.
-        const val GONE = 400L
+        const val GONE = 150L
     }
 }
 
